@@ -1738,6 +1738,48 @@ Type REFUNDED to continue.`);
   function privateMoneyInput(pence){return ((Number(pence||0))/100).toFixed(2);}
   function privatePence(value){const n=Number.parseFloat(String(value||'0').replace(/[^0-9.-]/g,''));return Number.isFinite(n)?Math.max(0,Math.round(n*100)):0;}
   function privateField(label,value){return `<div class="private-detail-field"><span>${esc(label)}</span><strong>${esc(value||'—')}</strong></div>`;}
+  function privateInvoiceDate(value){
+    const day=String(value||'').slice(0,10);
+    if(!/^\d{4}-\d{2}-\d{2}$/.test(day))return '';
+    const date=new Date(day+'T12:00:00Z');
+    return Number.isFinite(date.getTime())&&date.toISOString().slice(0,10)===day
+      ? new Intl.DateTimeFormat('en-GB',{day:'numeric',month:'long',year:'numeric',timeZone:'UTC'}).format(date) : '';
+  }
+  function privateBalanceInvoice(item){
+    const total=Number(item.total_pence),paid=Number(item.paid_pence),remaining=total-paid;
+    if(!item.quote_id||!['CONFIRMED_DEPOSIT','BALANCE_DUE'].includes(item.status)||
+      !Number.isSafeInteger(total)||!Number.isSafeInteger(paid)||paid<=0||remaining<=0)return null;
+    if(item.latest_payment_status==='PENDING'||item.quote_status!=='QUOTE_ACCEPTED'||
+      paid!==Number(item.deposit_pence)||remaining!==Number(item.balance_due_pence)){
+      return {warning:'Check the payment record and accepted quote before preparing a balance invoice.'};
+    }
+    const due=privateInvoiceDate(item.balance_due_date);
+    const event=privateInvoiceDate(item.agreed_date||item.preferred_date);
+    const venue=item.agreed_venue||item.venue_name;
+    const description=['Remaining balance for private line dancing',event,venue].filter(Boolean).join(', ');
+    const notes=money(total)+' agreed total; '+money(paid)+' deposit already paid.';
+    return {description,notes,due,remaining,text:[
+      'Customer: '+item.customer_name,
+      'Email: '+(item.customer_email||'Check customer email'),
+      'Booking reference: '+item.reference,
+      'Line item: '+description,
+      'Amount to invoice: '+money(remaining),
+      'Due date: '+(due||'Check agreed due date'),
+      'Invoice note: '+notes
+    ].join('\n')};
+  }
+  function privateBalanceInvoicePanel(item){
+    const invoice=privateBalanceInvoice(item);
+    if(!invoice)return '';
+    if(invoice.warning)return `<section class="private-workflow-box"><h3>Balance invoice</h3><p>${esc(invoice.warning)}</p></section>`;
+    return `<details class="private-workflow-box"><summary>Prepare balance invoice · ${esc(money(invoice.remaining))}</summary>
+      <p>Use these details to create the invoice in SumUp. This won’t send anything or create a payment request.</p>
+      <p>If you send a separate payable invoice, don’t also request payment through the booking portal. Check that HQ reflects the payment afterwards.</p>
+      <label>Invoice details<textarea data-private-balance-text rows="9" readonly>${esc(invoice.text)}</textarea></label>
+      <button type="button" class="button secondary" data-private-balance-copy>Copy invoice details</button>
+      <p aria-live="polite" data-private-balance-feedback></p>
+    </details>`;
+  }
   function openPrivateEvent(id){
     const item=state.privateEvents.find(row=>String(row.id)===String(id));
     const dialog=$('#privateEventDialog'),box=$('#privateEventDetail');
@@ -1756,6 +1798,8 @@ Type REFUNDED to continue.`);
       <div class="private-detail-block"><span>Accessibility / additional notes</span><p>${esc([item.accessibility_notes,item.additional_notes].filter(Boolean).join('\n\n')||'—')}</p></div>
 
       ${item.quote_id?`<section class="private-payment-summary"><h3>Payment status</h3><div class="private-detail-grid">${privateField('Quote total',money(item.total_pence||0))}${privateField('Paid',money(item.paid_pence||0))}${privateField('Remaining',money(Math.max(0,Number(item.total_pence||0)-Number(item.paid_pence||0))))}${privateField('Latest payment',item.latest_payment_status?`${privateStatusLabel(item.latest_payment_kind)} · ${privateStatusLabel(item.latest_payment_status)}`:'No payment yet')}</div>${item.latest_payment_reference?`<p class="private-payment-ref">SumUp checkout: ${esc(item.latest_payment_reference)}</p>`:''}${item.latest_paid_at?`<p class="private-payment-ref">Last paid: ${esc(fmt(item.latest_paid_at))}</p>`:''}</section>`:''}
+
+      ${privateBalanceInvoicePanel(item)}
 
       <section class="private-workflow-box">
         <h3>Review decision</h3>
@@ -2142,6 +2186,20 @@ Type REFUNDED to continue.`);
   $('#emailTemplateSelect')?.addEventListener('change',event=>event.target.value&&applyEmailTemplate(event.target.value));
   $('#closePrivateEventDialog')?.addEventListener('click',()=>$('#privateEventDialog')?.close());
   $('#privateEventDialog')?.addEventListener('click',event=>{if(event.target.id==='privateEventDialog')event.currentTarget.close();});
+  $('#privateEventDetail')?.addEventListener('click',async event=>{
+    const button=event.target.closest('[data-private-balance-copy]');
+    if(!button)return;
+    const section=button.closest('details'), field=section.querySelector('[data-private-balance-text]');
+    const feedback=section.querySelector('[data-private-balance-feedback]');
+    try{
+      await navigator.clipboard.writeText(field.value);
+      feedback.textContent='Invoice details copied.';
+    }catch(_){
+      field.focus();
+      field.select();
+      feedback.textContent='The details are selected. Copy them from the text box.';
+    }
+  });
   $('#privateEventDetail')?.addEventListener('input',event=>{if(event.target.closest('#privateQuoteForm'))updatePrivateQuoteTotal();});
   $('#privateEventDetail')?.addEventListener('submit',event=>{if(event.target.id==='privateQuoteForm')submitPrivateQuote(event);});
   $('#closeCustomerCrm')?.addEventListener('click',()=>{const dialog=$('#customerCrmDialog');dialog?.close();document.documentElement.classList.remove('crm-dialog-open');document.body.classList.remove('crm-dialog-open');});
