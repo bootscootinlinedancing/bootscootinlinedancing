@@ -1,5 +1,6 @@
 import {fulfilVerifiedPayment,runBoundedReconciliation,reconciliationWarnings,reconciliationEnabled,paymentFulfilmentFence,paymentFulfilmentCommit} from './payment-reconciliation.js';
 import {adminSpecialEvents,publicSpecialEvents,createSpecialEventReservation,applySpecialEventCheckoutState,verifySpecialEventCheckout,processSpecialEventConfirmations,sendSpecialEventConfirmationDeliveryTest,specialEventDocumentUpload,specialEventDocumentDownload,specialEventArtworkUpload,specialEventArtwork,specialEventMediaUpload,specialEventMedia,specialEventMediaMultipartStart,specialEventMediaMultipartPart,specialEventMediaMultipartComplete} from './special-events.js';
+import {publicEventWaitlist,publicEventWaitlistOffer,adminEventWaitlist,expireEventWaitlistOffers} from './event-waiting-list-api.js';
 
 const INDEX_KEY = '__system/media-index.json';
 const json = (data, status = 200) => new Response(JSON.stringify(data), {
@@ -3076,23 +3077,28 @@ async function reconcileClassSold(env, classId) {
 
 
 function normalisePromoCode(value){return clean(value,48).toUpperCase().replace(/[^A-Z0-9-]/g,'');}
-function promoDiscountPence(promo, subtotal){
+function promoDiscountPence(promo, subtotal,unitPrice=0){
   const total=Math.max(0,Number(subtotal)||0), value=Math.max(0,Number(promo?.discount_value)||0);
+  if(promo?.issued_reason==='COMPLIMENTARY_CLASS')return Math.min(total,Math.max(0,Number(unitPrice)||0));
   if(promo?.discount_type==='FREE') return total;
   if(promo?.discount_type==='PERCENT') return Math.min(total,Math.round(total*Math.min(100,value)/100));
   if(promo?.discount_type==='FIXED') return Math.min(total,value);
   return 0;
 }
-async function validatePromotion(env,{code,email,classId,subtotal,anniversary=false}){
+async function validatePromotion(env,{code,email,classId,subtotal,unitPrice=0,ticketProductCode='',classStartsAt='',anniversary=false}){
   const normalized=normalisePromoCode(code); if(!normalized)return {valid:false,error:'Enter a promo code.'};
   await env.BOOKINGS_DB.prepare(`UPDATE promotion_codes SET active=1 WHERE code=? AND issued_reason='WELCOME' AND active=0 AND NOT EXISTS(SELECT 1 FROM promotion_redemptions WHERE promotion_code_id=promotion_codes.id) AND NOT EXISTS(SELECT 1 FROM bookings WHERE lower(customer_email)=lower(promotion_codes.customer_email) AND status='PAID') AND NOT EXISTS(SELECT 1 FROM bookings b JOIN booking_holds h ON h.id=b.hold_id WHERE b.promo_code=promotion_codes.code AND b.status='PENDING' AND h.expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now'))`).bind(normalized).run();
-  const row=await env.BOOKINGS_DB.prepare(`SELECT pc.*,p.name promotion_name,p.discount_type,p.discount_value,p.starts_at,p.ends_at,p.max_uses promotion_max_uses,p.uses_per_customer,p.applicable_class_id,p.personal_only,p.active promotion_active FROM promotion_codes pc JOIN promotions p ON p.id=pc.promotion_id WHERE pc.code=?`).bind(normalized).first();
+  const row=await env.BOOKINGS_DB.prepare(`SELECT pc.*,p.name promotion_name,p.discount_type,p.discount_value,p.starts_at,p.ends_at,p.max_uses promotion_max_uses,p.uses_per_customer,p.applicable_class_id,p.personal_only,p.active promotion_active,campaign.valid_from campaign_valid_from,campaign.valid_until campaign_valid_until FROM promotion_codes pc JOIN promotions p ON p.id=pc.promotion_id LEFT JOIN complimentary_admission_campaigns campaign ON campaign.promotion_id=p.id WHERE pc.code=?`).bind(normalized).first();
   if(!row||!row.promotion_active)return {valid:false,error:'This promo code is not valid.'};
   if(anniversary&&row.issued_reason==='WELCOME')return {valid:false,error:'Welcome discounts are for regular class bookings only.'};
   const now=Date.now(); if(row.starts_at&&new Date(row.starts_at).getTime()>now)return {valid:false,error:'This promo code is not active yet.'};
   if((row.ends_at&&new Date(row.ends_at).getTime()<now)||(row.expires_at&&new Date(row.expires_at).getTime()<now))return {valid:false,error:'This promo code has expired.'};
   if(row.applicable_class_id&&row.applicable_class_id!==classId)return {valid:false,error:'This promo code does not apply to this class.'};
   if(row.customer_email&&String(row.customer_email).toLowerCase()!==String(email||'').toLowerCase())return {valid:false,error:'This personal promo code belongs to another customer.'};
+  if(row.issued_reason==='COMPLIMENTARY_CLASS'){
+    const classDate=String(classStartsAt||'').slice(0,10);
+    if(ticketProductCode!=='CLASS_SOCIAL'||anniversary||classDate<row.campaign_valid_from||classDate>row.campaign_valid_until)return {valid:false,error:'This complimentary admission is valid for one regular Class + Social ticket during 2027.'};
+  }
   if(row.issued_reason==='WELCOME'){
     const priorPaid=await env.BOOKINGS_DB.prepare(`SELECT id FROM bookings WHERE lower(customer_email)=lower(?) AND status='PAID' LIMIT 1`).bind(email||'').first();
     if(priorPaid)return {valid:false,error:'This welcome discount is only valid on your first booking.'};
@@ -3102,17 +3108,17 @@ async function validatePromotion(env,{code,email,classId,subtotal,anniversary=fa
   if(Number(codeUses?.n||0)>=Number(row.max_uses||1))return {valid:false,error:'This promo code has already been used.'};
   const customerUses=await env.BOOKINGS_DB.prepare(`SELECT COUNT(*) n FROM promotion_redemptions WHERE promotion_code_id=? AND lower(customer_email)=lower(?)`).bind(row.id,email||'').first();
   if(Number(customerUses?.n||0)>=Number(row.uses_per_customer||1))return {valid:false,error:'You have already used this promo code.'};
-  const discount=promoDiscountPence(row,subtotal); if(discount<=0)return {valid:false,error:'This promo code does not reduce this booking.'};
+  const discount=promoDiscountPence(row,subtotal,unitPrice); if(discount<=0)return {valid:false,error:'This promo code does not reduce this booking.'};
   return {valid:true,code:normalized,promotion_code_id:row.id,promotion_name:row.promotion_name,discount_pence:discount,total_pence:Math.max(0,subtotal-discount),discount_type:row.discount_type,discount_value:row.discount_value,issued_reason:row.issued_reason||null};
 }
-async function claimWelcomePromotion(env,promotion){
-  if(promotion?.issued_reason!=='WELCOME')return true;
-  const claimed=await env.BOOKINGS_DB.prepare(`UPDATE promotion_codes SET active=0 WHERE id=? AND issued_reason='WELCOME' AND active=1 AND NOT EXISTS(SELECT 1 FROM promotion_redemptions WHERE promotion_code_id=promotion_codes.id) AND NOT EXISTS(SELECT 1 FROM bookings WHERE lower(customer_email)=lower(promotion_codes.customer_email) AND status='PAID')`).bind(promotion.promotion_code_id).run();
+async function claimSingleUsePromotion(env,promotion){
+  if(!['WELCOME','COMPLIMENTARY_CLASS'].includes(promotion?.issued_reason))return true;
+  const claimed=await env.BOOKINGS_DB.prepare(`UPDATE promotion_codes SET active=0 WHERE id=? AND issued_reason=? AND active=1 AND NOT EXISTS(SELECT 1 FROM promotion_redemptions WHERE promotion_code_id=promotion_codes.id)`).bind(promotion.promotion_code_id,promotion.issued_reason).run();
   return Number(claimed?.meta?.changes||0)===1;
 }
-async function releaseWelcomePromotion(env,promotionCodeId){
+async function releaseSingleUsePromotion(env,promotionCodeId){
   if(!promotionCodeId)return;
-  await env.BOOKINGS_DB.prepare(`UPDATE promotion_codes SET active=1 WHERE id=? AND issued_reason='WELCOME' AND active=0 AND NOT EXISTS(SELECT 1 FROM promotion_redemptions WHERE promotion_code_id=promotion_codes.id) AND NOT EXISTS(SELECT 1 FROM bookings WHERE lower(customer_email)=lower(promotion_codes.customer_email) AND status='PAID') AND NOT EXISTS(SELECT 1 FROM bookings b JOIN booking_holds h ON h.id=b.hold_id WHERE b.promo_code=promotion_codes.code AND b.status='PENDING' AND h.expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now'))`).bind(promotionCodeId).run();
+  await env.BOOKINGS_DB.prepare(`UPDATE promotion_codes SET active=1 WHERE id=? AND issued_reason IN ('WELCOME','COMPLIMENTARY_CLASS') AND active=0 AND NOT EXISTS(SELECT 1 FROM promotion_redemptions WHERE promotion_code_id=promotion_codes.id) AND NOT EXISTS(SELECT 1 FROM bookings b JOIN booking_holds h ON h.id=b.hold_id WHERE b.promo_code=promotion_codes.code AND b.status='PENDING' AND h.expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now')) AND (issued_reason='COMPLIMENTARY_CLASS' OR NOT EXISTS(SELECT 1 FROM bookings WHERE lower(customer_email)=lower(promotion_codes.customer_email) AND status='PAID'))`).bind(promotionCodeId).run();
 }
 async function issuePersonalPromotion(env,{email,name,type='BIRTHDAY',percent=20,days=30}){
   const normalizedEmail=String(email||'').toLowerCase(); if(!emailOk(normalizedEmail))return null;
@@ -3152,8 +3158,17 @@ async function publicPromoValidate(request,env){
   if(resolved.error)return json({error:resolved.error},resolved.status);
   const unitPrice=anniversaryClass&&anniversary.current_release?Number(anniversary.current_release.price_pence):Number(resolved.product.price_pence);
   const quantity=Math.max(1,Math.min(4,Number(body.quantity)||1)); const subtotal=unitPrice*quantity;
-  const result=await validatePromotion(env,{code:body.code,email:clean(body.email,160).toLowerCase(),classId,subtotal,anniversary:anniversaryClass});
+  const result=await validatePromotion(env,{code:body.code,email:clean(body.email,160).toLowerCase(),classId,subtotal,unitPrice,ticketProductCode:resolved.product.code,classStartsAt:classRow.starts_at,anniversary:anniversaryClass});
   return result.valid?json({ok:true,...result,subtotal_pence:subtotal}):json({error:result.error},400);
+}
+
+async function sendRegularWaitlistConfirmation(env,{id,name,email,classRow,quantity,secureToken}){
+  const manageUrl=`https://bootscootinlinedancing.co.uk/booking-confirmation.html?token=${encodeURIComponent(secureToken)}`;
+  const when=londonDateParts(classRow.starts_at);
+  const paragraphs=[`Your request for ${quantity} place${quantity===1?'':'s'} at ${classRow.title} is safely on the waiting list.`,`Class: ${classRow.title} · ${when.date} at ${when.time} · ${classRow.venue}.`,`Joining the waiting list does not guarantee admission. We’ll contact you if enough places become available. Waiting-list consent is separate from marketing consent.`];
+  const html=brandedEmailHtml({heading:'You’re on the waiting list',greeting:`Hi ${name},`,paragraphs,buttons:[{label:'MANAGE MY REQUEST',href:manageUrl}]});
+  const text=`You’re on the waiting list\n\nHi ${name},\n\n${paragraphs.join('\n\n')}\n\nManage your request: ${manageUrl}`;
+  await sendTransactionalEmail(env,email,`You’re on the waiting list — ${classRow.title}`,html,text,'bookings',{idempotencyKey:`regular-waitlist-${id}`});
 }
 
 async function createClassReservation(request, env) {
@@ -3169,6 +3184,7 @@ async function createClassReservation(request, env) {
   const classId = clean(body.classId, 120);
   let quantity = Number(body.quantity);
   const requestedWaitlist = clean(body.bookingMode, 20) === 'waitlist';
+  const acceptsFewer = body.accepts_fewer===true||body.accepts_fewer==='on';
   const requestedPromoCode = normalisePromoCode(body.promo_code || '');
 
   if (!name || !emailOk(email) || !classId) {
@@ -3237,11 +3253,13 @@ async function createClassReservation(request, env) {
   const reference = `BS-${new Date().toISOString().slice(2,10).replaceAll('-','')}-${crypto.randomUUID().slice(0,6).toUpperCase()}`;
 
   if (requestedWaitlist || spaces < quantity) {
+    const existingWait=await env.BOOKINGS_DB.prepare(`SELECT id FROM waiting_list WHERE class_id=? AND lower(customer_email)=lower(?) AND COALESCE(ticket_product_code,'')=COALESCE(?, '') AND status IN ('WAITING','OFFERED') LIMIT 1`).bind(classId,email,ticketType).first();if(existingWait)return json({error:'You already have an active waiting-list request for this class and ticket.'},409);
     const waitInsert=env.BOOKINGS_DB.prepare(
-      `INSERT INTO waiting_list(id,class_id,customer_name,customer_email,quantity,status,secure_token,ticket_type,ticket_price_pence,ticket_entry_time,ticket_product_code,ticket_product_label,ticket_starts_at,ticket_ends_at,ticket_entry_at)
-       VALUES(?,?,?,?,?,'WAITING',?,?,?,?,?,?,?,?,?)`
-    ).bind(id,classId,name,email,quantity,secureToken,['CLASS_SOCIAL','SOCIAL_ONLY'].includes(ticketType)?ticketType:null,Number(product.price_pence),ticketType==='SOCIAL_ONLY'?(product.entry_at||classRow.social_only_entry_time):null,ticketType,product.label,product.starts_at||null,product.ends_at||null,product.entry_at||null);
-    const waitStatements=[waitInsert];if(sundayDetails)waitStatements.push(sundaySessionWaitingInsert(env,id,classId,sundayDetails));await env.BOOKINGS_DB.batch(waitStatements);
+      `INSERT INTO waiting_list(id,class_id,customer_name,customer_email,quantity,status,secure_token,ticket_type,ticket_price_pence,ticket_entry_time,ticket_product_code,ticket_product_label,ticket_starts_at,ticket_ends_at,ticket_entry_at,accepts_fewer)
+       VALUES(?,?,?,?,?,'WAITING',?,?,?,?,?,?,?,?,?,?)`
+    ).bind(id,classId,name,email,quantity,secureToken,['CLASS_SOCIAL','SOCIAL_ONLY'].includes(ticketType)?ticketType:null,Number(product.price_pence),ticketType==='SOCIAL_ONLY'?(product.entry_at||classRow.social_only_entry_time):null,ticketType,product.label,product.starts_at||null,product.ends_at||null,product.entry_at||null,acceptsFewer?1:0);
+    const waitStatements=[waitInsert];if(sundayDetails)waitStatements.push(sundaySessionWaitingInsert(env,id,classId,sundayDetails));try{await env.BOOKINGS_DB.batch(waitStatements);}catch(error){if(/UNIQUE/i.test(String(error?.message||error)))return json({error:'You already have an active waiting-list request for this class and ticket.'},409);throw error;}
+    await sendRegularWaitlistConfirmation(env,{id,name,email,classRow,quantity,secureToken}).catch(error=>console.error('WAITLIST_CONFIRMATION_FAILED',id,error?.message||error));
 
     return json({
       ok: true,
@@ -3276,7 +3294,7 @@ async function createClassReservation(request, env) {
   let promotion = null;
   if(sundaySession&&requestedPromoCode)return json({error:'Promotion codes cannot be used with Sunday Sessions tickets.'},400);
   if(requestedPromoCode){
-    promotion = await validatePromotion(env,{code:requestedPromoCode,email,classId,subtotal:originalAmount,anniversary:anniversaryClass});
+    promotion = await validatePromotion(env,{code:requestedPromoCode,email,classId,subtotal:originalAmount,unitPrice,ticketProductCode:ticketType,classStartsAt:classRow.starts_at,anniversary:anniversaryClass});
     if(!promotion.valid)return json({error:promotion.error},400);
   }
   const discountPence = promotion?.discount_pence || 0;
@@ -3312,18 +3330,20 @@ async function createClassReservation(request, env) {
     `).bind(holdId,classId,quantity,holdExpiry,['CLASS_SOCIAL','SOCIAL_ONLY'].includes(ticketType)?ticketType:null,unitPrice,ticketType==='SOCIAL_ONLY'?(product.entry_at||classRow.social_only_entry_time):null,ticketType,product.label,product.starts_at||null,product.ends_at||null,product.entry_at||null,classId,new Date().toISOString(),quantity,new Date().toISOString()).run();
 
   if(Number(holdResult?.meta?.changes||0)===0){
+    const existingWait=await env.BOOKINGS_DB.prepare(`SELECT id FROM waiting_list WHERE class_id=? AND lower(customer_email)=lower(?) AND COALESCE(ticket_product_code,'')=COALESCE(?, '') AND status IN ('WAITING','OFFERED') LIMIT 1`).bind(classId,email,ticketType).first();if(existingWait)return json({error:'You already have an active waiting-list request for this class and ticket.'},409);
     const waitInsert=env.BOOKINGS_DB.prepare(
-      `INSERT INTO waiting_list(id,class_id,customer_name,customer_email,quantity,status,secure_token,ticket_type,ticket_price_pence,ticket_entry_time,ticket_product_code,ticket_product_label,ticket_starts_at,ticket_ends_at,ticket_entry_at)
-       VALUES(?,?,?,?,?,'WAITING',?,?,?,?,?,?,?,?,?)`
-    ).bind(id,classId,name,email,quantity,secureToken,['CLASS_SOCIAL','SOCIAL_ONLY'].includes(ticketType)?ticketType:null,unitPrice,ticketType==='SOCIAL_ONLY'?(product.entry_at||classRow.social_only_entry_time):null,ticketType,product.label,product.starts_at||null,product.ends_at||null,product.entry_at||null);
-    const waitStatements=[waitInsert];if(sundayDetails)waitStatements.push(sundaySessionWaitingInsert(env,id,classId,sundayDetails));await env.BOOKINGS_DB.batch(waitStatements);
+      `INSERT INTO waiting_list(id,class_id,customer_name,customer_email,quantity,status,secure_token,ticket_type,ticket_price_pence,ticket_entry_time,ticket_product_code,ticket_product_label,ticket_starts_at,ticket_ends_at,ticket_entry_at,accepts_fewer)
+       VALUES(?,?,?,?,?,'WAITING',?,?,?,?,?,?,?,?,?,?)`
+    ).bind(id,classId,name,email,quantity,secureToken,['CLASS_SOCIAL','SOCIAL_ONLY'].includes(ticketType)?ticketType:null,unitPrice,ticketType==='SOCIAL_ONLY'?(product.entry_at||classRow.social_only_entry_time):null,ticketType,product.label,product.starts_at||null,product.ends_at||null,product.entry_at||null,acceptsFewer?1:0);
+    const waitStatements=[waitInsert];if(sundayDetails)waitStatements.push(sundaySessionWaitingInsert(env,id,classId,sundayDetails));try{await env.BOOKINGS_DB.batch(waitStatements);}catch(error){if(/UNIQUE/i.test(String(error?.message||error)))return json({error:'You already have an active waiting-list request for this class and ticket.'},409);throw error;}
+    await sendRegularWaitlistConfirmation(env,{id,name,email,classRow,quantity,secureToken}).catch(error=>console.error('WAITLIST_CONFIRMATION_FAILED',id,error?.message||error));
     return json({
       ok:true,waitlisted:true,reference,status:'WAITLISTED',secure_token:secureToken,customer_token:customerToken,
       message:'You have been added to the waiting list. No payment has been taken.'
     },201);
   }
 
-  const welcomePromotionRequiresClaim=promotion?.issued_reason==='WELCOME';
+  const welcomePromotionRequiresClaim=['WELCOME','COMPLIMENTARY_CLASS'].includes(promotion?.issued_reason);
   let welcomePromotionClaimed=false;
 
   // Try the upgraded schema first. If the customer_token column has not yet
@@ -3371,7 +3391,7 @@ async function createClassReservation(request, env) {
   }
 
   if(welcomePromotionRequiresClaim){
-    welcomePromotionClaimed=await claimWelcomePromotion(env,promotion);
+    welcomePromotionClaimed=await claimSingleUsePromotion(env,promotion);
     if(!welcomePromotionClaimed){
       await env.BOOKINGS_DB.batch([
         env.BOOKINGS_DB.prepare(`DELETE FROM bookings WHERE id=?`).bind(id),
@@ -3390,7 +3410,7 @@ async function createClassReservation(request, env) {
       env.BOOKINGS_DB.prepare(`DELETE FROM bookings WHERE id=?`).bind(id),
       env.BOOKINGS_DB.prepare(`UPDATE booking_holds SET expires_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?`).bind(holdId)
     ]).catch(()=>{});
-    if(welcomePromotionClaimed)await releaseWelcomePromotion(env,promotion.promotion_code_id);
+    if(welcomePromotionClaimed)await releaseSingleUsePromotion(env,promotion.promotion_code_id);
     return json({error:'Your booking could not be completed. No payment has been taken. Please try again.',code:'ATTENDEE_SETUP_FAILED'},500);
   }
 
@@ -3414,7 +3434,10 @@ async function createClassReservation(request, env) {
       bookingConfirmationInsert(env,id)
     ]);
     await reconcileClassSold(env,classId);
-    if(promotion)await env.BOOKINGS_DB.prepare(`INSERT OR IGNORE INTO promotion_redemptions(id,promotion_code_id,booking_id,customer_email,discount_pence) VALUES(?,?,?,?,?)`).bind(crypto.randomUUID(),promotion.promotion_code_id,id,email,discountPence).run();
+    if(promotion){
+      await env.BOOKINGS_DB.prepare(`INSERT OR IGNORE INTO promotion_redemptions(id,promotion_code_id,booking_id,customer_email,discount_pence) VALUES(?,?,?,?,?)`).bind(crypto.randomUUID(),promotion.promotion_code_id,id,email,discountPence).run();
+      if(promotion.issued_reason==='COMPLIMENTARY_CLASS')await env.BOOKINGS_DB.prepare(`UPDATE complimentary_admission_entitlements SET status='REDEEMED',redemption_booking_id=? WHERE promotion_code_id=? AND status IN ('ISSUED','EMAILED')`).bind(id,promotion.promotion_code_id).run();
+    }
     const paidBooking=await bookingWithClass(env,id); if(paidBooking)await deliverBookingNotification(env,paidBooking,'BOOKING_PAID');
     return json({ok:true,reference,status:'PAID',secure_token:secureToken,customer_token:customerToken,discount_pence:discountPence,total_pence:0},201);
   }
@@ -3470,7 +3493,7 @@ async function createClassReservation(request, env) {
           `INSERT INTO audit_log(actor,action,target_type,target_id,metadata_json) VALUES(?,?,?,?,?)`
         ).bind(email, 'SUMUP_CHECKOUT_FAILED', 'booking', id, JSON.stringify({ status: sumup.status, providerMessage }))
       ]);
-      if(welcomePromotionClaimed)await releaseWelcomePromotion(env,promotion.promotion_code_id);
+      if(welcomePromotionClaimed)await releaseSingleUsePromotion(env,promotion.promotion_code_id);
       return json({
         error: 'SumUp could not open the secure payment page. No payment or booking has been taken. Please try again.',
         reference
@@ -3480,7 +3503,7 @@ async function createClassReservation(request, env) {
         env.BOOKINGS_DB.prepare(`UPDATE booking_holds SET expires_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?`).bind(holdId),
         sundayDetails?env.BOOKINGS_DB.prepare(`UPDATE bookings SET status='FAILED',admin_notes='Payment provider unavailable; no payment was taken.' WHERE id=? AND status='PENDING'`).bind(id):env.BOOKINGS_DB.prepare(`DELETE FROM bookings WHERE id=?`).bind(id)
       ]);
-      if(welcomePromotionClaimed)await releaseWelcomePromotion(env,promotion.promotion_code_id);
+      if(welcomePromotionClaimed)await releaseSingleUsePromotion(env,promotion.promotion_code_id);
       return json({
         error: 'The secure payment service is temporarily unavailable. No payment or booking has been taken. Please try again.',
         reference
@@ -3584,7 +3607,7 @@ async function applySumUpCheckoutStateLegacy(env, booking, checkout, actor = 'SU
       await awardLoyaltyStampForBooking(env, booking.id);
     }
     booking.status = 'PAID';
-    if(booking.promo_code){const pc=await env.BOOKINGS_DB.prepare(`SELECT id FROM promotion_codes WHERE code=?`).bind(booking.promo_code).first();if(pc)await env.BOOKINGS_DB.prepare(`INSERT OR IGNORE INTO promotion_redemptions(id,promotion_code_id,booking_id,customer_email,discount_pence) VALUES(?,?,?,?,?)`).bind(crypto.randomUUID(),pc.id,booking.id,booking.customer_email,Number(booking.discount_pence||0)).run();}
+    if(booking.promo_code){const pc=await env.BOOKINGS_DB.prepare(`SELECT id,issued_reason FROM promotion_codes WHERE code=?`).bind(booking.promo_code).first();if(pc){await env.BOOKINGS_DB.prepare(`INSERT OR IGNORE INTO promotion_redemptions(id,promotion_code_id,booking_id,customer_email,discount_pence) VALUES(?,?,?,?,?)`).bind(crypto.randomUUID(),pc.id,booking.id,booking.customer_email,Number(booking.discount_pence||0)).run();if(pc.issued_reason==='COMPLIMENTARY_CLASS')await env.BOOKINGS_DB.prepare(`UPDATE complimentary_admission_entitlements SET status='REDEEMED',redemption_booking_id=? WHERE promotion_code_id=? AND status IN ('ISSUED','EMAILED')`).bind(booking.id,pc.id).run();}}
     booking.provider_transaction_id = transactionId || booking.provider_transaction_id;
     booking.provider_transaction_code = transactionCode || booking.provider_transaction_code;
     return booking;
@@ -3607,7 +3630,7 @@ async function applySumUpCheckoutStateLegacy(env, booking, checkout, actor = 'SU
       ]);
       if(booking.promo_code){
         const failedPromo=await env.BOOKINGS_DB.prepare(`SELECT id,issued_reason FROM promotion_codes WHERE code=?`).bind(booking.promo_code).first();
-        if(failedPromo?.issued_reason==='WELCOME')await releaseWelcomePromotion(env,failedPromo.id);
+        if(['WELCOME','COMPLIMENTARY_CLASS'].includes(failedPromo?.issued_reason))await releaseSingleUsePromotion(env,failedPromo.id);
       }
       await settleSundayWaitingOffer(env,booking.id,checkoutStatus);
     }
@@ -4229,6 +4252,15 @@ async function cancelBooking(request,env){
     env.BOOKINGS_DB.prepare(`UPDATE booking_holds SET expires_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?`).bind(booking.hold_id),
     env.BOOKINGS_DB.prepare(`INSERT INTO audit_log(actor,action,target_type,target_id,metadata_json) VALUES(?,?,?,?,?)`).bind(booking.customer_email,'CUSTOMER_CANCELLED','booking',booking.id,JSON.stringify({band,refundStatus}))
   ]);
+  if(hours>=24&&booking.promo_code){
+    const code=await env.BOOKINGS_DB.prepare(`SELECT pc.id,pc.issued_reason,e.id entitlement_id,e.campaign_id FROM promotion_codes pc LEFT JOIN complimentary_admission_entitlements e ON e.promotion_code_id=pc.id WHERE pc.code=?`).bind(booking.promo_code).first();
+    if(code?.issued_reason==='COMPLIMENTARY_CLASS')await env.BOOKINGS_DB.batch([
+      env.BOOKINGS_DB.prepare(`DELETE FROM promotion_redemptions WHERE promotion_code_id=? AND booking_id=?`).bind(code.id,booking.id),
+      env.BOOKINGS_DB.prepare(`UPDATE promotion_codes SET active=1 WHERE id=? AND NOT EXISTS(SELECT 1 FROM promotion_redemptions WHERE promotion_code_id=?)`).bind(code.id,code.id),
+      env.BOOKINGS_DB.prepare(`UPDATE complimentary_admission_entitlements SET status='ISSUED',redemption_booking_id=NULL WHERE id=? AND redemption_booking_id=?`).bind(code.entitlement_id,booking.id),
+      env.BOOKINGS_DB.prepare(`INSERT INTO complimentary_admission_audit(id,campaign_id,entitlement_id,action,actor,reason,metadata_json) VALUES(?,?,?,'RESTORED',?,'Eligible booking cancellation restored the single-use admission.',?)`).bind(crypto.randomUUID(),code.campaign_id,code.entitlement_id,booking.customer_email,JSON.stringify({booking_id:booking.id}))
+    ]);
+  }
   await reconcileClassSold(env,booking.class_id);
 
   const message=band==='FULL_REFUND'
@@ -8110,6 +8142,60 @@ async function publicMedia(request, env, url) {
   }
 }
 
+const COMPLIMENTARY_CAMPAIGN_ID='complimentary-2026-12-11';
+const COMPLIMENTARY_PROMOTION_ID='promo-complimentary-2026-12-11';
+const COMPLIMENTARY_SOURCE_CLASS='class-social-2026-12-11-low-places';
+const COMPLIMENTARY_SUBJECT='A little message from me and a thank you ❤️';
+function complimentaryCode(){const bytes=crypto.getRandomValues(new Uint8Array(8));return `THANKYOU-${[...bytes].map(value=>value.toString(16).padStart(2,'0')).join('').toUpperCase()}`;}
+function complimentaryEmailPreview({name='there',codes=[]}){
+  const codeLines=codes.map(code=>`<strong style="display:block;font-size:22px;letter-spacing:.08em;margin:6px 0">${htmlEscape(code)}</strong>`).join('');
+  const plural=codes.length>1;
+  const body=`<p>Hey ${htmlEscape(name)},</p><p>I just wanted to personally reach out following Friday night's class.</p><p>Firstly, I'm so sorry for how the evening ended. One minute I was absolutely fine and the next I was struggling to breathe. It all happened so suddenly, and I honestly still don't quite know what happened.</p><p>I'm still in hospital at the moment, but I'm feeling a lot better and the doctors are continuing to run some tests to get to the bottom of everything.</p><p>I also want to say a huge thank you to everyone for your kindness, understanding and support. It genuinely means more to me than you probably realise.</p><p>Anyone who knows me knows how much our Friday nights mean to me and how much I love being on that dance floor with you all. The last thing I ever wanted was for the evening to end the way it did.</p><p>As a little apology and a thank you, I'd love to invite every one of you who was booked onto Friday's class back for a complimentary line dancing class of your choice during 2027, on me. ❤️</p><p>Your personal complimentary admission ${plural?'codes are':'code is'}:</p>${codeLines}<p>Simply enter ${plural?'a code':'your code'} when booking through our website to redeem ${plural?'each free class':'your free class'}. ${plural?'They are':'It is'} valid until 31 December 2027, so there's absolutely no rush to use ${plural?'them':'it'}.</p><p><a href="https://bootscootinlinedancing.co.uk/bookings.html" style="display:inline-block;background:#b31320;color:#fff;padding:12px 18px;text-decoration:none;font-weight:bold">BOOK YOUR FREE CLASS</a></p><p>Thank you for being part of this incredible little community we've built together. I really do feel very lucky to have you all.</p><p>Hopefully, I'll be back on that dance floor with you very soon!</p><p>Lots of love,<br>Nora x<br>Boot Scootin’ Line Dancing 🤠</p>`;
+  return `<!doctype html><html><body style="margin:0;background:#100707;font-family:Arial,sans-serif"><table role="presentation" width="100%" style="padding:24px"><tr><td align="center"><table role="presentation" width="100%" style="max-width:640px;background:#fff8e9;border:2px solid #d51f2b"><tr><td style="padding:28px;color:#2a1512"><p style="color:#b31320;font-weight:bold;letter-spacing:.12em">BOOT SCOOTIN’ LINE DANCING</p>${body}</td></tr></table></td></tr></table></body></html>`;
+}
+async function adminComplimentaryCampaign(request,env){
+  const check=requireAccessAdmin(request,env);if(check.response)return check.response;
+  const actor=check.state.email||'hq';
+  const sourceRows=await env.BOOKINGS_DB.prepare(`SELECT a.id attendee_id,a.booking_id,a.snapshot_name attendee_name,a.snapshot_email attendee_email,b.reference,b.customer_name,b.customer_email,b.quantity,b.payment_provider,b.amount_pence
+    FROM booking_attendees a JOIN bookings b ON b.id=a.booking_id
+    WHERE b.class_id=? AND b.status='PAID' AND COALESCE(a.attendance_status,'EXPECTED')<>'CANCELLED'
+    ORDER BY b.created_at,a.place_number,a.id`).bind(COMPLIMENTARY_SOURCE_CLASS).all();
+  const source=sourceRows.results||[];
+  const eligible=source.filter(row=>emailOk(String(row.attendee_email||row.customer_email||'').trim().toLowerCase()));
+  const missing=source.filter(row=>!emailOk(String(row.attendee_email||row.customer_email||'').trim().toLowerCase()));
+  if(request.method==='POST'){
+    if(!request.headers.get('Origin')||!sameOriginWrite(request))return json({error:'This HQ request could not be verified.'},403);
+    const body=await request.json().catch(()=>null);
+    if(body?.action==='REVOKE'){
+      const entitlementId=clean(body.entitlement_id,120),reason=clean(body.reason,500);if(!entitlementId||!reason)return json({error:'Choose an entitlement and enter an audit reason.'},400);
+      const results=await env.BOOKINGS_DB.batch([env.BOOKINGS_DB.prepare(`UPDATE complimentary_admission_entitlements SET status='REVOKED' WHERE id=? AND campaign_id=? AND status IN ('ISSUED','EMAILED')`).bind(entitlementId,COMPLIMENTARY_CAMPAIGN_ID),env.BOOKINGS_DB.prepare(`INSERT INTO complimentary_admission_audit(id,campaign_id,entitlement_id,action,actor,reason) SELECT ?,?,?,'REVOKED',?,? WHERE changes()=1`).bind(crypto.randomUUID(),COMPLIMENTARY_CAMPAIGN_ID,entitlementId,actor,reason),env.BOOKINGS_DB.prepare(`UPDATE promotion_codes SET active=0 WHERE id=(SELECT promotion_code_id FROM complimentary_admission_entitlements WHERE id=? AND campaign_id=? AND status='REVOKED') AND active=1`).bind(entitlementId,COMPLIMENTARY_CAMPAIGN_ID)]);
+      return Number(results?.[0]?.meta?.changes||0)?json({ok:true,status:'REVOKED'}):json({error:'That entitlement is already used, revoked or unavailable.'},409);
+    }
+    if(body?.action!=='PREPARE'||body?.confirmation!=='PREPARE 11 DECEMBER COMPLIMENTARY CAMPAIGN — DO NOT SEND')return json({error:'The preview-only preparation confirmation is invalid.'},400);
+    const existing=await env.BOOKINGS_DB.prepare(`SELECT id FROM complimentary_admission_campaigns WHERE id=?`).bind(COMPLIMENTARY_CAMPAIGN_ID).first();
+    if(existing)return json({ok:true,idempotent:true,campaign_id:COMPLIMENTARY_CAMPAIGN_ID,email_status:'PREVIEW_ONLY'});
+    const statements=[
+      env.BOOKINGS_DB.prepare(`INSERT INTO promotions(id,name,code_prefix,discount_type,discount_value,starts_at,ends_at,max_uses,uses_per_customer,personal_only,active) VALUES(?,?,?,'FIXED',0,?,?,?,1,1,1)`).bind(COMPLIMENTARY_PROMOTION_ID,'Complimentary Class Admission','THANKYOU','2027-01-01T00:00:00Z','2027-12-31T23:59:59Z',eligible.length),
+      env.BOOKINGS_DB.prepare(`INSERT INTO complimentary_admission_campaigns(id,promotion_id,name,source_class_id,valid_from,valid_until,email_subject,email_status,created_by) VALUES(?,?,?,?,?,?,?,'PREVIEW_ONLY',?)`).bind(COMPLIMENTARY_CAMPAIGN_ID,COMPLIMENTARY_PROMOTION_ID,'11 December 2026 — Complimentary Class Admission',COMPLIMENTARY_SOURCE_CLASS,'2027-01-01','2027-12-31',COMPLIMENTARY_SUBJECT,actor)
+    ];
+    for(const row of eligible){
+      const entitlementId=crypto.randomUUID(),codeId=crypto.randomUUID(),code=complimentaryCode(),recipientEmail=String(row.attendee_email||row.customer_email).trim().toLowerCase(),recipientName=clean(row.attendee_name||row.customer_name,120)||'Boot Scootin’ dancer';
+      statements.push(
+        env.BOOKINGS_DB.prepare(`INSERT INTO promotion_codes(id,promotion_id,code,customer_email,issued_reason,expires_at,max_uses,active) VALUES(?,?,?,?,?,'2027-12-31T23:59:59Z',1,1)`).bind(codeId,COMPLIMENTARY_PROMOTION_ID,code,recipientEmail,'COMPLIMENTARY_CLASS'),
+        env.BOOKINGS_DB.prepare(`INSERT INTO complimentary_admission_entitlements(id,campaign_id,promotion_code_id,source_booking_id,source_attendee_id,recipient_name,recipient_email) VALUES(?,?,?,?,?,?,?)`).bind(entitlementId,COMPLIMENTARY_CAMPAIGN_ID,codeId,row.booking_id,row.attendee_id,recipientName,recipientEmail),
+        env.BOOKINGS_DB.prepare(`INSERT INTO complimentary_admission_audit(id,campaign_id,entitlement_id,action,actor,reason,metadata_json) VALUES(?,?,?,'ISSUED',?,'Eligible paid attendee from the 11 December 2026 class register.',?)`).bind(crypto.randomUUID(),COMPLIMENTARY_CAMPAIGN_ID,entitlementId,actor,JSON.stringify({source_booking_reference:row.reference,email_status:'PREVIEW_ONLY'}))
+      );
+    }
+    await env.BOOKINGS_DB.batch(statements);
+  }else if(request.method!=='GET')return json({error:'Method not allowed.'},405);
+  const campaign=await env.BOOKINGS_DB.prepare(`SELECT * FROM complimentary_admission_campaigns WHERE id=?`).bind(COMPLIMENTARY_CAMPAIGN_ID).first();
+  const entitlements=campaign?(await env.BOOKINGS_DB.prepare(`SELECT e.id,e.recipient_name,e.recipient_email,e.status,e.redemption_booking_id,pc.code,b.reference source_booking_reference,rb.reference redemption_booking_reference FROM complimentary_admission_entitlements e JOIN promotion_codes pc ON pc.id=e.promotion_code_id LEFT JOIN bookings b ON b.id=e.source_booking_id LEFT JOIN bookings rb ON rb.id=e.redemption_booking_id WHERE e.campaign_id=? ORDER BY e.recipient_email,e.created_at`).bind(COMPLIMENTARY_CAMPAIGN_ID).all()).results||[]:[];
+  const byEmail=new Map();for(const item of entitlements){const group=byEmail.get(item.recipient_email)||{name:item.recipient_name,email:item.recipient_email,codes:[]};group.codes.push(item.code);byEmail.set(item.recipient_email,group);}
+  const uniqueSourceEmails=new Set(eligible.map(row=>String(row.attendee_email||row.customer_email).trim().toLowerCase()));
+  const ticketPrice=await env.BOOKINGS_DB.prepare(`SELECT price_pence FROM class_ticket_products WHERE class_id=? AND product_code='CLASS_SOCIAL' LIMIT 1`).bind(COMPLIMENTARY_SOURCE_CLASS).first();
+  return json({ok:true,campaign:campaign||{id:COMPLIMENTARY_CAMPAIGN_ID,name:'11 December 2026 — Complimentary Class Admission',email_status:'NOT_PREPARED'},summary:{registered_attendees:source.length,eligible_admissions:eligible.length,unique_recipient_emails:uniqueSourceEmails.size,group_bookings:[...new Set(source.filter(row=>Number(row.quantity)>1).map(row=>row.reference))],attendees_without_individual_email:source.filter(row=>!emailOk(String(row.attendee_email||'').trim().toLowerCase())).length,complimentary_source_attendees:source.filter(row=>row.payment_provider==='COMPLIMENTARY').length,missing_customer_details:missing.length,exclusions:source.length-eligible.length,potential_value_pence:eligible.length*Number(ticketPrice?.price_pence||0)},entitlements,recipients:[...byEmail.values()].map(group=>({...group,preview_html:complimentaryEmailPreview(group)})),individual_preview_html:complimentaryEmailPreview({name:'Dancer',codes:['THANKYOU-PRIVATE-PREVIEW']}),group_preview_html:complimentaryEmailPreview({name:'Group booker',codes:['THANKYOU-PRIVATE-ONE','THANKYOU-PRIVATE-TWO']}),subject:COMPLIMENTARY_SUBJECT,send_enabled:false});
+}
+
 
 async function adminAdmissionRewards(request,env){
   const check=requireAccessAdmin(request,env);if(check.response)return check.response;
@@ -8272,7 +8358,7 @@ async function serveMedia(request, env, pathname) {
 
 export {sundaySessionSelection,sundaySessionProducts,announcementIsVisible,londonCalendarDate,CHRISTMAS_HOEDOWN,christmasHoedownProduct};
 export default {
-  async scheduled(event, env, ctx) { ctx.waitUntil(Promise.all([processDueCampaigns(env),processAutomaticBookingNotifications(env),Promise.resolve({delegated:true,enabled:reconciliationEnabled(env)}),processSpecialEventConfirmations(env,(to,subject,html,text,options)=>sendTransactionalEmail(env,to,subject,html,text,'events',options))])); },
+  async scheduled(event, env, ctx) { ctx.waitUntil(Promise.all([processDueCampaigns(env),processAutomaticBookingNotifications(env),Promise.resolve({delegated:true,enabled:reconciliationEnabled(env)}),processSpecialEventConfirmations(env,(to,subject,html,text,options)=>sendTransactionalEmail(env,to,subject,html,text,'events',options)),expireEventWaitlistOffers(env)])); },
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const incomingPath = url.pathname;
@@ -8291,6 +8377,12 @@ export default {
       if (path === '/api/special-event-reservations' && request.method === 'POST') {
         if (!specialEventSumUpConfigured(env)) return json({error:'Special Event payment setup is not complete. No booking or payment has been created.'},503);
         return createSpecialEventReservation(request,env,{sumUpFetch:specialEventSumUpFetch,resolveCustomerIdentity});
+      }
+      if (path === '/api/event-waiting-list' && ['GET','POST','DELETE'].includes(request.method)) {
+        return publicEventWaitlist(request,env,(to,subject,html,text,options)=>sendTransactionalEmail(env,to,subject,html,text,'events',options));
+      }
+      if (path === '/api/event-waiting-list-offer' && ['GET','POST'].includes(request.method)) {
+        return publicEventWaitlistOffer(request,env,{reserve:(reservedRequest,context,reservationOptions)=>createSpecialEventReservation(reservedRequest,context,{sumUpFetch:specialEventSumUpFetch,resolveCustomerIdentity},reservationOptions)});
       }
       if (path === '/api/event-announcements' && request.method === 'GET') return publicEventAnnouncements(env);
       if (path === '/api/class-pass-products' && request.method === 'GET') return publicClassPassProducts(env);
@@ -8349,6 +8441,11 @@ export default {
       if (path === '/api/admin/special-events') {
         const check=requireAccessAdmin(request,env);if(check.response)return check.response;
         return adminSpecialEvents(request,env,check.state,{sendEmail:(to,subject,html,text,options)=>sendTransactionalEmail(env,to,subject,html,text,'events',options)});
+      }
+      if (path === '/api/admin/event-waiting-list') {
+        const check=requireAccessAdmin(request,env);if(check.response)return check.response;
+        if(request.method==='POST'&&(!request.headers.get('Origin')||!sameOriginWrite(request)))return json({error:'This HQ request could not be verified.'},403);
+        return adminEventWaitlist(request,env,check.state,{sendEmail:(to,subject,html,text,options)=>sendTransactionalEmail(env,to,subject,html,text,'events',options)});
       }
       if (path === '/api/admin/special-event-owner-payment-test' && request.method === 'POST') {
         const check=requireAccessAdmin(request,env);if(check.response)return check.response;
@@ -8472,6 +8569,7 @@ export default {
       if (path === '/api/admin/customers') return await adminCustomers(request, env);
       if (path === '/api/admin/promotions') return adminPromotions(request, env);
       if (path === '/api/admin/admission-rewards') return adminAdmissionRewards(request, env);
+      if (path === '/api/admin/complimentary-admission-campaign') return adminComplimentaryCampaign(request,env);
       if (path === '/api/admin/emails') return adminEmailCentre(request, env, ctx);
       if (path === '/api/mailing-list/subscribe' && request.method === 'POST') return subscribeMailingList(request, env);
       if (path === '/api/email/unsubscribe' && request.method === 'GET') return unsubscribeEmail(request, env, url);

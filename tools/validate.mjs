@@ -67,7 +67,8 @@ const standaloneTests=[
   'welcome-offer-regression.mjs',
   'fast-checkin-ui-regression.mjs',
   'fast-checkin-server-regression.mjs',
-  'johnny-checkin-ui-regression.mjs'
+  'johnny-checkin-ui-regression.mjs',
+  'waitlist-complimentary-regression.mjs'
 ];
 for(const test of standaloneTests){
   const result=spawnSync(process.execPath,[join(rootPath,'tests',test)],{encoding:'utf8'});

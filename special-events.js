@@ -118,6 +118,8 @@ export async function publicSpecialEvents(request,env,url){
         env.BOOKINGS_DB.prepare(`SELECT id,event_date,label,display_order FROM special_event_days WHERE event_id=? ORDER BY display_order`).bind(event.id).all(),
         env.BOOKINGS_DB.prepare(`SELECT p.day_id,p.item_type,p.title,p.description,p.starts_at,p.ends_at,p.timing_confirmed,p.programme_status,p.display_order FROM special_event_programme_items p WHERE p.event_id=? ORDER BY p.day_id,p.display_order`).bind(event.id).all(),
         env.BOOKINGS_DB.prepare(`SELECT p.id,p.code,p.name,p.description,p.product_type,p.price_pence,p.allocation,p.release_state,p.password_required,p.requires_qualifying_admission,p.is_junior,p.requires_guardian,p.competition_eligible,p.includes_saturday_evening,p.max_per_checkout,p.display_order,
+          COALESCE((SELECT s.enabled FROM special_event_waitlist_settings s WHERE s.product_id=p.id),0) waitlist_enabled,
+          COALESCE((SELECT s.target_product_id FROM special_event_waitlist_settings s WHERE s.product_id=p.id),p.id) waitlist_product_id,
           COALESCE((SELECT SUM(b.quantity) FROM special_event_bookings b WHERE b.product_id=p.id AND b.status='PAID'),0) sold_count,
           COALESCE((SELECT SUM(b.quantity) FROM special_event_bookings b WHERE b.product_id=p.id AND b.status='PAID' AND b.payment_provider='COMPLIMENTARY'),0) complimentary_count,
           COALESCE((SELECT SUM(h.quantity) FROM special_event_holds h WHERE h.product_id=p.id AND h.status='ACTIVE' AND h.expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now')),0) active_hold_count,
@@ -571,6 +573,8 @@ export async function createSpecialEventReservation(request,env,services,options
   if(!ownerPaymentTest)await refreshAutomaticReleases(env.BOOKINGS_DB,event.id);
   const product=ownerPaymentTest
     ?await env.BOOKINGS_DB.prepare(`SELECT * FROM special_event_ticket_products WHERE event_id=? AND code='SATURDAY_SOCIAL' AND name='Saturday Social & Spectator' AND price_pence=1500`).bind(event.id).first()
+    :options.waitingHold
+      ?await env.BOOKINGS_DB.prepare(`SELECT * FROM special_event_ticket_products WHERE event_id=? AND id=? AND code=?`).bind(event.id,options.waitingHold.product_id,code).first()
     :await env.BOOKINGS_DB.prepare(`SELECT * FROM special_event_ticket_products WHERE event_id=? AND code=? AND release_state='ACTIVE'`).bind(event.id,code).first();
   if(!product)return response({error:'This ticket is not currently available.'},409);
   const maximum=Math.min(Number(event.max_admission_per_checkout||4),Number(product.max_per_checkout||event.max_admission_per_checkout||4));
@@ -596,7 +600,7 @@ export async function createSpecialEventReservation(request,env,services,options
   }
   let customer;
   try{customer=await services.resolveCustomerIdentity(env,{email,name,phone,marketingConsent:false,source:'BOOKING'});}catch(_){return response({error:'This customer identity could not be verified safely.'},409);}
-  const holdId=crypto.randomUUID(),bookingId=crypto.randomUUID(),idempotencyKey=tidy(body.idempotency_key,160)||crypto.randomUUID(),expiresAt=new Date(Date.now()+15*60*1000).toISOString();
+  const holdId=options.waitingHold?.hold_id||crypto.randomUUID(),bookingId=crypto.randomUUID(),idempotencyKey=tidy(body.idempotency_key,160)||crypto.randomUUID(),expiresAt=options.waitingHold?.expires_at||new Date(Date.now()+15*60*1000).toISOString();
   const competitionQuantity=attendeeInput.filter(item=>item?.competition_entry).length;
   const competitionInventoryQuantity=product.code==='MINI_COMPETITION'?quantity:competitionQuantity;
   if(competitionInventoryQuantity){
@@ -607,7 +611,7 @@ export async function createSpecialEventReservation(request,env,services,options
   const secureToken=crypto.randomUUID()+crypto.randomUUID().replaceAll('-',''),customerToken=crypto.randomUUID()+crypto.randomUUID().replaceAll('-','');
   const eventAvailability=ownerPaymentTest?"e.id=? AND e.status='DRAFT' AND e.publication_enabled=0 AND e.checkout_enabled=0":"e.id=? AND e.status='PUBLISHED' AND e.checkout_enabled=1";
   const productAvailability=ownerPaymentTest?'p.id=?':"p.id=? AND p.release_state='ACTIVE'";
-  const holdInsert=env.BOOKINGS_DB.prepare(`INSERT INTO special_event_holds(id,event_id,product_id,customer_id,customer_email,quantity,amount_pence,competition_quantity,status,expires_at,idempotency_key)
+  let holdInsert=env.BOOKINGS_DB.prepare(`INSERT INTO special_event_holds(id,event_id,product_id,customer_id,customer_email,quantity,amount_pence,competition_quantity,status,expires_at,idempotency_key)
     SELECT ?,e.id,p.id,?,?,?,?,?,'ACTIVE',?,?
     FROM special_events e JOIN special_event_ticket_products p ON p.event_id=e.id
     WHERE ${eventAvailability} AND ${productAvailability}
@@ -625,7 +629,10 @@ export async function createSpecialEventReservation(request,env,services,options
         -COALESCE((SELECT SUM(b.quantity) FROM special_event_bookings b JOIN special_event_ticket_products bp ON bp.id=b.product_id WHERE b.event_id=e.id AND b.status='PAID' AND bp.includes_saturday_evening=1),0)
         -COALESCE((SELECT SUM(h.quantity) FROM special_event_holds h JOIN special_event_ticket_products hp ON hp.id=h.product_id WHERE h.event_id=e.id AND h.status='ACTIVE' AND h.expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now') AND hp.includes_saturday_evening=1),0))`)
     .bind(holdId,customer.id,email,quantity,amount,competitionQuantity,expiresAt,idempotencyKey,event.id,product.id,quantity,quantity,competitionInventoryQuantity,competitionInventoryQuantity,quantity);
-  const holdDays=env.BOOKINGS_DB.prepare(`INSERT INTO special_event_hold_days(hold_id,day_id,places)
+  if(options.waitingHold){
+    holdInsert=env.BOOKINGS_DB.prepare(`UPDATE special_event_holds SET customer_id=? WHERE id=? AND product_id=? AND lower(customer_email)=? AND quantity=? AND amount_pence=? AND status='ACTIVE' AND expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now') AND EXISTS(SELECT 1 FROM special_event_waitlist_offers o WHERE o.hold_id=? AND o.status='SENT' AND o.token_hash=? AND o.expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now')) AND NOT EXISTS(SELECT 1 FROM special_event_bookings b WHERE b.hold_id=?)`).bind(customer.id,holdId,product.id,email,quantity,amount,holdId,options.waitingHold.token_hash,holdId);
+  }
+  const holdDays=env.BOOKINGS_DB.prepare(`INSERT OR IGNORE INTO special_event_hold_days(hold_id,day_id,places)
     SELECT h.id,pd.day_id,?*pd.places_per_ticket FROM special_event_holds h JOIN special_event_product_days pd ON pd.product_id=h.product_id
     WHERE h.id=? AND pd.product_id=?`).bind(quantity,holdId,product.id);
   const results=await env.BOOKINGS_DB.batch([holdInsert,holdDays]);
@@ -644,12 +651,15 @@ export async function createSpecialEventReservation(request,env,services,options
     const checkout=await checkoutResponse.json().catch(()=>({})),raw=checkout.hosted_checkout_url||checkout.hosted_checkout?.url||'';let checkoutUrl='';try{const parsed=new URL(raw);if(parsed.protocol==='https:')checkoutUrl=parsed.toString();}catch(_){ }
     if(!checkoutResponse.ok||!checkout.id||!checkoutUrl)throw new Error('SUMUP_CHECKOUT_FAILED');
     await env.BOOKINGS_DB.prepare(`UPDATE special_event_bookings SET provider_checkout_id=?,updated_at=CURRENT_TIMESTAMP WHERE id=?`).bind(checkout.id,bookingId).run();
+    if(options.waitingHold)await env.BOOKINGS_DB.prepare(`UPDATE special_event_waitlist_offers SET status='CHECKOUT',booking_id=? WHERE hold_id=? AND status='SENT'`).bind(bookingId,holdId).run();
     return response({ok:true,reference,status:'PENDING',checkout_url:checkoutUrl,owner_payment_test:ownerPaymentTest},201);
   }catch(error){
-    await env.BOOKINGS_DB.batch([
+    const failureStatements=[
       env.BOOKINGS_DB.prepare(`UPDATE special_event_bookings SET status='FAILED',updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='PENDING'`).bind(bookingId),
       env.BOOKINGS_DB.prepare(`UPDATE special_event_holds SET status='RELEASED',expires_at=CURRENT_TIMESTAMP WHERE id=? AND status='ACTIVE'`).bind(holdId)
-    ]).catch(()=>{});
+    ];
+    if(options.waitingHold)failureStatements.push(env.BOOKINGS_DB.prepare(`UPDATE special_event_waitlist_offers SET status='EXPIRED' WHERE hold_id=? AND status IN ('SENT','CHECKOUT')`).bind(holdId));
+    await env.BOOKINGS_DB.batch(failureStatements).catch(()=>{});
     return response({error:'The secure payment checkout could not be created. No payment has been taken.'},502);
   }
 }
@@ -673,6 +683,8 @@ async function applySpecialEventCheckoutStateLegacy(env,booking,checkout){
       env.BOOKINGS_DB.prepare(`INSERT OR IGNORE INTO special_event_confirmation_outbox(id,booking_id,status,idempotency_key,recipient_email,subject) VALUES(?,?,?, ?,?,?)`).bind(crypto.randomUUID(),booking.id,confirmationStatus,`special-event-paid:${booking.id}`,booking.customer_email,SPECIAL_EVENT_CONFIRMATION_SUBJECT),
       env.BOOKINGS_DB.prepare(`INSERT OR IGNORE INTO special_event_activity(id,event_id,action,target_type,target_id,actor,reason,idempotency_key) VALUES(?,?,'PAYMENT_CONFIRMED','BOOKING',?,'SUMUP','Authoritative SumUp payment confirmed.',?)`).bind(crypto.randomUUID(),booking.event_id,booking.id,`special-event-paid:${booking.id}`)
     ];
+    statements.push(env.BOOKINGS_DB.prepare(`UPDATE special_event_waitlist_offers SET status='BOOKED' WHERE hold_id=? AND booking_id=? AND status='CHECKOUT'`).bind(booking.hold_id,booking.id));
+    statements.push(env.BOOKINGS_DB.prepare(`UPDATE special_event_waitlist_entries SET status='BOOKED',updated_at=CURRENT_TIMESTAMP WHERE id=(SELECT entry_id FROM special_event_waitlist_offers WHERE hold_id=? AND booking_id=?)`).bind(booking.hold_id,booking.id));
     const product=await env.BOOKINGS_DB.prepare(`SELECT product_type,requires_qualifying_admission,competition_eligible FROM special_event_ticket_products WHERE id=?`).bind(booking.product_id).first();
     if(product?.product_type==='ADMISSION'){
       const drafts=await env.BOOKINGS_DB.prepare(`SELECT * FROM special_event_booking_attendee_drafts WHERE booking_id=? ORDER BY attendee_index`).bind(booking.id).all(),draftRows=drafts.results||[];
@@ -702,7 +714,8 @@ async function applySpecialEventCheckoutStateLegacy(env,booking,checkout){
   }else if(['FAILED','EXPIRED'].includes(status)){
     await env.BOOKINGS_DB.batch([
       env.BOOKINGS_DB.prepare(`UPDATE special_event_bookings SET status='FAILED',updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='PENDING'`).bind(booking.id),
-      env.BOOKINGS_DB.prepare(`UPDATE special_event_holds SET status='RELEASED',expires_at=CURRENT_TIMESTAMP WHERE id=? AND status='ACTIVE'`).bind(booking.hold_id)
+      env.BOOKINGS_DB.prepare(`UPDATE special_event_holds SET status='RELEASED',expires_at=CURRENT_TIMESTAMP WHERE id=? AND status='ACTIVE'`).bind(booking.hold_id),
+      env.BOOKINGS_DB.prepare(`UPDATE special_event_waitlist_offers SET status='EXPIRED' WHERE hold_id=? AND booking_id=? AND status='CHECKOUT'`).bind(booking.hold_id,booking.id)
     ]);
   }
 }

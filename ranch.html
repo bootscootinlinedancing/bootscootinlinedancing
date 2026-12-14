@@ -111,6 +111,7 @@
       <button type="button" data-view="emails">Emails &amp; Mailing List</button>
       <button type="button" data-view="promotions">Promotions &amp; Rewards</button>
       <button type="button" data-view="admission-rewards">Admission Rewards</button>
+      <button type="button" data-view="waiting-lists">Waiting Lists</button>
       <button type="button" data-view="operations">Operations</button>
       <button type="button" data-view="private-events">Private Events</button>
       <button type="button" data-view="special-events">Special Events</button>
@@ -635,6 +636,12 @@
         </div>
         <div id="admissionRewardList" class="ranch-stack"><div class="ranch-loading">Loading rewards…</div></div>
         <article class="ranch-card"><h3>Class eligibility</h3><p>Every programme defaults to ineligible. Enable only the intended classes.</p><div id="admissionRewardEligibility" class="ranch-stack">Loading classes…</div></article>
+      </section>
+
+      <section class="ranch-view" data-view-panel="waiting-lists">
+        <div class="ranch-section-head"><div><p class="kicker red">Cancellation inventory only</p><h2>Event Waiting Lists</h2><p>First-come-first-served queues, owner-approved 24-hour offers and the 11 December complimentary campaign preview.</p></div><button type="button" id="refreshWaitingLists" class="ranch-button secondary">Refresh</button></div>
+        <article class="ranch-card"><h3>Queue controls</h3><p>Unused event capacity is never treated as cancellation inventory. Record a confirmed cancellation quantity before approving an offer.</p><form id="eventWaitingFilters" class="ranch-form-grid" role="search"><label class="wide">Search customer, email or ticket<input name="search" type="search" autocomplete="off"></label><label>Status<select name="status"><option value="">All statuses</option><option>WAITING</option><option>OFFERED</option><option>BOOKED</option><option>EXPIRED</option><option>WITHDRAWN</option></select></label><label>Ticket category<select name="product"><option value="">All ticket categories</option></select></label></form><div id="eventWaitingListAdmin" class="ranch-stack"><div class="ranch-loading">Loading waiting lists…</div></div></article>
+        <article class="ranch-card"><h3>11 December 2026 — Complimentary Class Admission</h3><p>Codes and private email previews can be prepared here. Customer sending remains disabled in code until a separate approved release.</p><label>Search prepared recipients<input id="complimentaryCampaignSearch" type="search" autocomplete="off"></label><div id="complimentaryCampaignAdmin" class="ranch-stack"><div class="ranch-loading">Loading campaign preview…</div></div></article>
       </section>
 
       <section class="ranch-view" data-view-panel="operations">
