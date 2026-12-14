@@ -3725,6 +3725,63 @@ async function reconcileSpecialEventBooking(env, booking, {sendConfirmation = tr
   return { outcome: 'UPDATED', status: verification.status };
 }
 
+const APPROVED_JOHNNY_RECOVERY = new Map([
+  ['BSE-261124-2B9FED', { email: 'paris@18cg.co.uk', product: 'SATURDAY_EXPERIENCE', amount: 3500, name: 'Paris' }],
+  ['BSE-261213-4660A4', { email: 'chloelharley@gmail.com', product: 'SATURDAY_EXPERIENCE', amount: 3500 }],
+  ['BSE-261213-728763', { email: 'kimreidy1@gmail.com', product: 'SATURDAY_EXPERIENCE', amount: 3500 }],
+  ['BSE-261128-988200', { email: 'jamesleek223@gmail.com', product: 'SATURDAY_SOCIAL', amount: 1500 }]
+]);
+
+async function recoverApprovedJohnnyBooking(env, reference, actor) {
+  const approved = APPROVED_JOHNNY_RECOVERY.get(reference);
+  if (!approved) return { error: 'This booking is not in the owner-approved recovery set.', status: 403 };
+  const booking = await env.BOOKINGS_DB.prepare(
+    `SELECT b.*,p.code product_code FROM special_event_bookings b
+     JOIN special_event_ticket_products p ON p.id=b.product_id
+     WHERE b.event_id='special-event-johnny-rossato-2027' AND b.reference=?`
+  ).bind(reference).first();
+  if (!booking) return { error: 'The approved booking was not found.', status: 404 };
+  if (String(booking.customer_email || '').trim().toLowerCase() !== approved.email ||
+      booking.product_code !== approved.product || Number(booking.amount_pence) !== approved.amount ||
+      Number(booking.quantity) !== 1 || booking.payment_provider !== 'SUMUP' || !booking.provider_checkout_id) {
+    return { error: 'The live booking no longer matches the approved recovery details.', status: 409 };
+  }
+  const checkout = await retrieveSumUpCheckout(env, booking.provider_checkout_id, 'SUMUP_SPECIAL_EVENTS_API_KEY');
+  if (!checkout) return { error: 'SumUp could not verify the checkout. No changes were made.', status: 502 };
+  const verification = verifySpecialEventCheckout(booking, checkout, env.SUMUP_MERCHANT_CODE);
+  if (!verification.ok || verification.status !== 'PAID') return { error: 'SumUp does not verify this booking as paid.', code: verification.code || verification.status, status: 409 };
+  const capacity = await specialEventRecoveryCapacity(env, booking);
+  if (booking.status !== 'PAID' && !capacity.ok) return { error: 'The verified payment cannot be recovered within current capacity.', blockers: capacity.blockers, status: 409 };
+
+  if (approved.name && booking.customer_name !== approved.name) {
+    await env.BOOKINGS_DB.batch([
+      env.BOOKINGS_DB.prepare(`UPDATE special_event_bookings SET customer_name=?,updated_at=CURRENT_TIMESTAMP WHERE id=?`).bind(approved.name,booking.id),
+      env.BOOKINGS_DB.prepare(`UPDATE customers SET name=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND lower(trim(email))=?`).bind(approved.name,booking.customer_id,approved.email),
+      env.BOOKINGS_DB.prepare(`UPDATE special_event_booking_attendee_drafts SET name=? WHERE booking_id=?`).bind(approved.name,booking.id)
+    ]);
+    booking.customer_name = approved.name;
+  }
+  if (booking.status === 'PENDING') await applySpecialEventCheckoutState(env, booking, checkout);
+  const delivery = await processSpecialEventConfirmations(
+    env,
+    (to, subject, html, text, options) => sendTransactionalEmail(env, to, subject, html, text, 'events', options),
+    1,
+    { bookingId: booking.id }
+  );
+  await env.BOOKINGS_DB.prepare(
+    `INSERT OR IGNORE INTO special_event_activity(id,event_id,action,target_type,target_id,actor,reason,metadata_json,idempotency_key)
+     VALUES(?,?,'OWNER_APPROVED_PAYMENT_RECOVERY','BOOKING',?,?,?, ?,?)`
+  ).bind(crypto.randomUUID(),booking.event_id,booking.id,actor,'Owner-approved targeted recovery of an authoritatively verified payment.',JSON.stringify({reference}),`approved-payment-recovery:${booking.id}`).run();
+  const result = await env.BOOKINGS_DB.prepare(
+    `SELECT b.reference,b.customer_name,b.customer_email,b.status,b.provider_transaction_id,
+      (SELECT COUNT(*) FROM special_event_attendees a WHERE a.booking_id=b.id AND a.status='ACTIVE') ticket_count,
+      (SELECT status FROM special_event_confirmation_outbox o WHERE o.booking_id=b.id) confirmation_status,
+      (SELECT provider_id FROM special_event_confirmation_outbox o WHERE o.booking_id=b.id) confirmation_provider_id
+     FROM special_event_bookings b WHERE b.id=?`
+  ).bind(booking.id).first();
+  return { ok: true, booking: result, delivery };
+}
+
 async function reconcilePendingSpecialEventBookings(env, eventId = 'special-event-johnny-rossato-2027') {
   const rows = await env.BOOKINGS_DB.prepare(
     `SELECT * FROM special_event_bookings
@@ -8336,6 +8393,15 @@ export default {
         return json({ok:true,...result});
       }
       if(path==='/api/admin/payment-verification')return readOnlyPaymentVerification(request,env);
+      if(path==='/api/admin/special-event-recover-approved'&&request.method==='POST'){
+        const check=requireAccessAdmin(request,env);if(check.response)return check.response;
+        if(!request.headers.get('Origin')||!sameOriginWrite(request))return json({error:'This HQ request could not be verified.'},403);
+        const body=await request.json().catch(()=>({})),reference=clean(body.reference,120);
+        if(body.confirmation!==`RECOVER APPROVED JOHNNY BOOKING ${reference}`)return json({error:'The recovery confirmation is invalid.'},400);
+        const result=await recoverApprovedJohnnyBooking(env,reference,check.state.email);
+        if(result.error)return json({error:result.error,code:result.code||null,blockers:result.blockers||[]},result.status||500);
+        return json(result);
+      }
       if (path === '/api/admin/special-event-payment-email-audit' && ['GET','POST'].includes(request.method)) {
         const check=requireAccessAdmin(request,env);if(check.response)return check.response;
         if(!specialEventSumUpConfigured(env))return json({error:'The dedicated Special Events payment connection is unavailable.'},503);
