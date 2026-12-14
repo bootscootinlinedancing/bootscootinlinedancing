@@ -651,14 +651,17 @@ export async function createSpecialEventReservation(request,env,services,options
     const checkout=await checkoutResponse.json().catch(()=>({})),raw=checkout.hosted_checkout_url||checkout.hosted_checkout?.url||'';let checkoutUrl='';try{const parsed=new URL(raw);if(parsed.protocol==='https:')checkoutUrl=parsed.toString();}catch(_){ }
     if(!checkoutResponse.ok||!checkout.id||!checkoutUrl)throw new Error('SUMUP_CHECKOUT_FAILED');
     await env.BOOKINGS_DB.prepare(`UPDATE special_event_bookings SET provider_checkout_id=?,updated_at=CURRENT_TIMESTAMP WHERE id=?`).bind(checkout.id,bookingId).run();
-    if(options.waitingHold)await env.BOOKINGS_DB.prepare(`UPDATE special_event_waitlist_offers SET status='CHECKOUT',booking_id=? WHERE hold_id=? AND status='SENT'`).bind(bookingId,holdId).run();
     return response({ok:true,reference,status:'PENDING',checkout_url:checkoutUrl,owner_payment_test:ownerPaymentTest},201);
   }catch(error){
+    if(options.waitingHold){
+      // Only fail this attempt. A competing request may already own the hold.
+      await env.BOOKINGS_DB.prepare(`UPDATE special_event_bookings SET status='FAILED',updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='PENDING' AND provider_checkout_id IS NULL`).bind(bookingId).run().catch(()=>{});
+      return response({error:'The secure checkout could not be opened. Contact Boot Scootin’ if you already started payment.'},502);
+    }
     const failureStatements=[
       env.BOOKINGS_DB.prepare(`UPDATE special_event_bookings SET status='FAILED',updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='PENDING'`).bind(bookingId),
       env.BOOKINGS_DB.prepare(`UPDATE special_event_holds SET status='RELEASED',expires_at=CURRENT_TIMESTAMP WHERE id=? AND status='ACTIVE'`).bind(holdId)
     ];
-    if(options.waitingHold)failureStatements.push(env.BOOKINGS_DB.prepare(`UPDATE special_event_waitlist_offers SET status='EXPIRED' WHERE hold_id=? AND status IN ('SENT','CHECKOUT')`).bind(holdId));
     await env.BOOKINGS_DB.batch(failureStatements).catch(()=>{});
     return response({error:'The secure payment checkout could not be created. No payment has been taken.'},502);
   }

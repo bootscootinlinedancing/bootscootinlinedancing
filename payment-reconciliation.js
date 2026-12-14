@@ -33,7 +33,14 @@ export async function fulfilVerifiedPayment(env,kind,booking,checkout,fulfil){
     if(!current||!['PENDING','PAID'].includes(current.status)||current.payment_provider!=='SUMUP')return current;
     if(current.status==='PAID')return current; // Never rewrite historical transaction IDs or emails.
     const transaction=verifiedTransaction(current,checkout,env.SUMUP_MERCHANT_CODE);
-    if(!transaction)return current; // PENDING/FAILED/EXPIRED are observations, not captured funds.
+    if(!transaction){
+      // Only a provider-verified terminal result can release a pinned invitation.
+      if(kind==='special'&&String(current.hold_id||'').startsWith('wait-')&&['FAILED','EXPIRED'].includes(checkout.status)){
+        await fulfil(current,checkout);
+        return db.prepare(`SELECT * FROM ${table} WHERE id=?`).bind(current.id).first();
+      }
+      return current;
+    }
     for(const [family,other,cc,tc] of [['regular','bookings','provider_checkout_id','provider_transaction_id'],['special','special_event_bookings','provider_checkout_id','provider_transaction_id'],['pass','member_passes','provider_checkout_id','provider_transaction_id'],['merch','merch_orders','provider_checkout_id','provider_transaction_id'],['private','private_event_payments','provider_reference','provider_reference'],['regular','payments','provider_reference','provider_reference']]){
       const rows=await db.prepare(`SELECT ${other==='payments'?'booking_id AS id':'id'} FROM ${other} WHERE ${cc}=? OR ${tc}=?`).bind(checkout.id,transaction.id).all();
       if((rows.results||[]).some(r=>family!==kind||r.id!==current.id))throw Error('PAYMENT_DUPLICATE_CLAIM');
@@ -82,7 +89,10 @@ export async function runBoundedReconciliation(env,{retrieve,regular,special,lim
         const fresh=await db.prepare(`SELECT status FROM ${tableFor(row.kind)} WHERE id=?`).bind(row.id).first();
         if(fresh?.status==='PAID'){summary.paid++;continue;}
       }
-      if(['FAILED','EXPIRED'].includes(checkout.status)){await paymentReview(env,row.kind,booking,'PAYMENT_NOT_CAPTURED');summary.review++;continue;}
+      if(['FAILED','EXPIRED'].includes(checkout.status)){
+        if(row.kind==='special'&&String(booking.hold_id||'').startsWith('wait-'))await special(booking,checkout);
+        await paymentReview(env,row.kind,booking,'PAYMENT_NOT_CAPTURED');summary.review++;continue;
+      }
       throw Error('PROVIDER_PENDING');
     }catch(error){
       const job=await db.prepare(`SELECT state FROM payment_reconciliation_jobs WHERE kind=? AND booking_id=?`).bind(row.kind,row.id).first();

@@ -52,6 +52,21 @@ let reservationBody=null;const offerCheckout=await publicEventWaitlistOffer(new 
 const currentExpiry=db.prepare(`SELECT expires_at FROM special_event_waitlist_offers WHERE entry_id=?`).get(queueEntry.id).expires_at;db.prepare(`UPDATE special_event_waitlist_offers SET expires_at='2001-01-01T00:00:00.000Z' WHERE entry_id=?`).run(queueEntry.id);await expireEventWaitlistOffers(env);assert.equal(db.prepare(`SELECT status FROM special_event_waitlist_offers WHERE entry_id=?`).get(queueEntry.id).status,'EXPIRED');assert(currentExpiry>'2026-01-01');
 
 const worker=readFileSync(new URL('../_worker.js',import.meta.url),'utf8');
+db.exec(`
+  INSERT INTO customers(id,name,email) VALUES('payer','Synthetic payer','payer@example.test');
+  INSERT INTO special_event_waitlist_entries(id,product_id,customer_name,customer_email,requested_quantity,manage_token_hash) VALUES('payer-entry','product','Synthetic payer','payer@example.test',1,'payer-manage');
+  INSERT INTO special_event_holds(id,event_id,product_id,customer_email,quantity,amount_pence,status,expires_at,idempotency_key) VALUES('wait-payer','event','product','payer@example.test',1,5000,'ACTIVE','2099-01-01T00:00:00.000Z','payer-hold');
+  INSERT INTO special_event_waitlist_offers(id,entry_id,hold_id,offered_quantity,token_hash,approved_by,expires_at,status) VALUES('payer-offer','payer-entry','wait-payer',1,'payer-offer-token','hq@example.test','2099-01-01T00:00:00.000Z','SENT');
+  INSERT INTO special_event_bookings(id,reference,event_id,product_id,hold_id,customer_id,customer_name,customer_email,quantity,product_code_snapshot,product_name_snapshot,unit_price_pence_snapshot,amount_pence,secure_token,customer_token,terms_accepted_at) VALUES('payer-booking','BSE-SYNTHETIC','event','product','wait-payer','payer','Synthetic payer','payer@example.test',1,'SATURDAY_EXPERIENCE','Saturday Experience',5000,5000,'payer-secure','payer-customer',CURRENT_TIMESTAMP);
+  UPDATE special_event_waitlist_offers SET expires_at='2001-01-01T00:00:00.000Z' WHERE id='payer-offer';
+`);
+await expireEventWaitlistOffers(env);
+assert.equal(db.prepare("SELECT status FROM special_event_waitlist_offers WHERE id='payer-offer'").get().status,'CHECKOUT');
+assert.equal(db.prepare("SELECT count(*) n FROM special_event_holds WHERE id='wait-payer' AND status='ACTIVE' AND julianday(expires_at)>julianday('now')").get().n,1);
+const before=db.prepare("SELECT authorised_inventory n FROM special_event_waitlist_settings WHERE product_id='product'").get().n;
+db.exec("UPDATE special_event_bookings SET status='FAILED' WHERE id='payer-booking'");
+assert.equal(db.prepare("SELECT status FROM special_event_holds WHERE id='wait-payer'").get().status,'RELEASED');
+assert.equal(db.prepare("SELECT authorised_inventory n FROM special_event_waitlist_settings WHERE product_id='product'").get().n,before+1);
 assert.match(worker,/issued_reason==='COMPLIMENTARY_CLASS'.*Math\.min\(total,Math\.max\(0,Number\(unitPrice\)/s);
 assert.match(worker,/ticketProductCode!==['"]CLASS_SOCIAL['"]/);
 assert.match(worker,/COMPLIMENTARY_CAMPAIGN_ID='complimentary-2026-12-11'/);

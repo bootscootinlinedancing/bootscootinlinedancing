@@ -119,6 +119,28 @@ CREATE TABLE special_event_waitlist_audit (
   metadata_json TEXT,
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
+-- The invitation deadline limits checkout creation, not payment settlement.
+-- Pin the existing hold in the same transaction that creates the booking.
+CREATE TRIGGER special_event_waitlist_begin_checkout
+AFTER INSERT ON special_event_bookings
+WHEN NEW.hold_id LIKE 'wait-%' AND NEW.status='PENDING'
+BEGIN
+  UPDATE special_event_waitlist_offers SET status='CHECKOUT',booking_id=NEW.id
+    WHERE hold_id=NEW.hold_id AND status='SENT' AND expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now');
+  SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,'WAITLIST_OFFER_NOT_AVAILABLE') END;
+  UPDATE special_event_holds SET expires_at='9999-12-31T23:59:59.000Z'
+    WHERE id=NEW.hold_id AND status='ACTIVE';
+  SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,'WAITLIST_HOLD_NOT_AVAILABLE') END;
+END;
+
+CREATE TRIGGER special_event_waitlist_failed_checkout
+AFTER UPDATE OF status ON special_event_bookings
+WHEN NEW.hold_id LIKE 'wait-%' AND OLD.status='PENDING' AND NEW.status='FAILED'
+BEGIN
+  UPDATE special_event_waitlist_offers SET status='EXPIRED'
+    WHERE hold_id=NEW.hold_id AND booking_id=NEW.id AND status='CHECKOUT';
+END;
 CREATE TRIGGER special_event_waitlist_audit_no_update BEFORE UPDATE ON special_event_waitlist_audit BEGIN
   SELECT RAISE(ABORT,'waitlist audit is immutable');
 END;
