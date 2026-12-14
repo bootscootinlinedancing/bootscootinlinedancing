@@ -48,6 +48,7 @@ CREATE TABLE special_event_waitlist_offers (
   approved_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   expires_at TEXT NOT NULL,
   sent_at TEXT,
+  dispatch_payload TEXT,
   booking_id TEXT REFERENCES special_event_bookings(id),
   CHECK(datetime(expires_at) IS NOT NULL)
 );

@@ -35,8 +35,14 @@ export async function publicEventWaitlist(request,env,sendEmail){
     if(request.method==='DELETE'){
       if(request.headers.get('origin')!==url.origin)return json({error:'This request could not be verified.'},403);
       const row=await env.BOOKINGS_DB.prepare(`SELECT id,product_id,status FROM special_event_waitlist_entries WHERE manage_token_hash=?`).bind(await hash(raw)).first();if(!row)return json({error:'This waiting-list link is invalid.'},404);
-      if(row.status==='OFFERED')await env.BOOKINGS_DB.prepare(`UPDATE special_event_waitlist_offers SET status='WITHDRAWN' WHERE entry_id=? AND status IN ('APPROVED','SENT','CHECKOUT')`).bind(row.id).run();
-      await env.BOOKINGS_DB.batch([env.BOOKINGS_DB.prepare(`UPDATE special_event_waitlist_entries SET status='WITHDRAWN',updated_at=CURRENT_TIMESTAMP WHERE id=? AND status IN ('WAITING','OFFERED')`).bind(row.id),env.BOOKINGS_DB.prepare(`INSERT INTO special_event_waitlist_audit(id,entry_id,product_id,action,actor,reason) VALUES(?,?,?,'WITHDRAWN','CUSTOMER','Customer left the waiting list.')`).bind(crypto.randomUUID(),row.id,row.product_id)]);return json({ok:true,status:'WITHDRAWN'});
+      if(row.status==='WITHDRAWN')return json({ok:true,status:'WITHDRAWN'});
+      const results=await env.BOOKINGS_DB.batch([
+        env.BOOKINGS_DB.prepare(`UPDATE special_event_waitlist_offers SET status='WITHDRAWN',dispatch_payload=NULL WHERE entry_id=? AND status IN ('APPROVED','SENT') AND NOT EXISTS(SELECT 1 FROM special_event_bookings WHERE hold_id=special_event_waitlist_offers.hold_id AND status IN ('PENDING','PAID'))`).bind(row.id),
+        env.BOOKINGS_DB.prepare(`UPDATE special_event_waitlist_entries SET status='WITHDRAWN',updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='WAITING'`).bind(row.id)
+      ]);
+      if(!results.some(result=>Number(result.meta?.changes)))return json({error:'This request cannot be withdrawn while a checkout is pending or after it has been closed.'},409);
+      await env.BOOKINGS_DB.prepare(`INSERT INTO special_event_waitlist_audit(id,entry_id,product_id,action,actor,reason) VALUES(?,?,?,'WITHDRAWN','CUSTOMER','Customer left the waiting list.')`).bind(crypto.randomUUID(),row.id,row.product_id).run();
+      return json({ok:true,status:'WITHDRAWN'});
     }
     return json({error:'Method not allowed.'},405);
   }catch(error){console.error('EVENT_WAITLIST_ERROR',error);return json({error:'The waiting-list request could not be completed safely.'},500);}
@@ -70,12 +76,19 @@ export async function adminEventWaitlist(request,env,admin,services={}){
   }
   if(action==='DISPATCH'){
     const offer=await env.BOOKINGS_DB.prepare(`SELECT o.*,w.customer_name,w.customer_email,p.name product_name,e.title event_title FROM special_event_waitlist_offers o JOIN special_event_waitlist_entries w ON w.id=o.entry_id JOIN special_event_ticket_products p ON p.id=w.product_id JOIN special_events e ON e.id=p.event_id WHERE o.entry_id=? AND o.status='APPROVED' AND o.expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now')`).bind(clean(body.entry_id,120)).first();if(!offer||!services.sendEmail)return json({error:'That approved offer is unavailable.'},409);
-    const raw=newToken(),expiresAt=new Date(Date.now()+24*60*60*1000).toISOString(),offerUrl=`${url.origin}/event-waiting-list-offer.html?token=${raw}`;await env.BOOKINGS_DB.batch([env.BOOKINGS_DB.prepare(`UPDATE special_event_waitlist_offers SET token_hash=?,expires_at=? WHERE id=? AND status='APPROVED'`).bind(await hash(raw),expiresAt,offer.id),env.BOOKINGS_DB.prepare(`UPDATE special_event_holds SET expires_at=? WHERE id=? AND status='ACTIVE'`).bind(expiresAt,offer.hold_id)]);
-    const subject=`Your private ${offer.event_title} ticket offer`,html=`<!doctype html><html><body style="background:#100707;font-family:Arial"><main style="max-width:620px;margin:24px auto;background:#fff8e9;border:2px solid #b31320;padding:28px"><h1>A ticket has become available</h1><p>Hi ${escape(offer.customer_name)},</p><p>${offer.offered_quantity} × ${escape(offer.product_name)} ${Number(offer.offered_quantity)===1?'is':'are'} reserved exclusively for you for 24 hours.</p><p><a href="${escape(offerUrl)}">BOOK MY TICKETS</a></p><p>This secure link cannot be forwarded or reused.</p></main></body></html>`;await services.sendEmail(offer.customer_email,subject,html,`Your private 24-hour offer: ${offerUrl}`,{idempotencyKey:`waitlist-offer-${offer.id}`});await env.BOOKINGS_DB.batch([env.BOOKINGS_DB.prepare(`UPDATE special_event_waitlist_offers SET status='SENT',sent_at=CURRENT_TIMESTAMP WHERE id=? AND status='APPROVED'`).bind(offer.id),env.BOOKINGS_DB.prepare(`INSERT INTO special_event_waitlist_audit(id,entry_id,product_id,action,actor,reason) SELECT ?,w.id,w.product_id,'OFFER_SENT',?,? FROM special_event_waitlist_entries w WHERE w.id=?`).bind(crypto.randomUUID(),actor,reason,offer.entry_id)]);return json({ok:true,status:'SENT'});
+    const expiresAt=new Date(Date.now()+24*60*60*1000).toISOString(),raw=newToken();
+    await env.BOOKINGS_DB.batch([
+      env.BOOKINGS_DB.prepare(`UPDATE special_event_waitlist_offers SET token_hash=?,dispatch_payload=?,expires_at=? WHERE id=? AND status='APPROVED' AND dispatch_payload IS NULL`).bind(await hash(raw),`${url.origin}/event-waiting-list-offer.html?token=${raw}`,expiresAt,offer.id),
+      env.BOOKINGS_DB.prepare(`UPDATE special_event_holds SET expires_at=(SELECT expires_at FROM special_event_waitlist_offers WHERE id=?) WHERE id=? AND status='ACTIVE'`).bind(offer.id,offer.hold_id)
+    ]);
+    const dispatch=await env.BOOKINGS_DB.prepare(`SELECT dispatch_payload FROM special_event_waitlist_offers WHERE id=? AND status='APPROVED' AND expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now')`).bind(offer.id).first();
+    if(!dispatch?.dispatch_payload)return json({error:'That approved offer is unavailable.'},409);
+    const offerUrl=dispatch.dispatch_payload;
+    const subject=`Your private ${offer.event_title} ticket offer`,html=`<!doctype html><html><body style="background:#100707;font-family:Arial"><main style="max-width:620px;margin:24px auto;background:#fff8e9;border:2px solid #b31320;padding:28px"><h1>A ticket has become available</h1><p>Hi ${escape(offer.customer_name)},</p><p>${offer.offered_quantity} × ${escape(offer.product_name)} ${Number(offer.offered_quantity)===1?'is':'are'} reserved exclusively for you for 24 hours.</p><p><a href="${escape(offerUrl)}">BOOK MY TICKETS</a></p><p>This secure link cannot be forwarded or reused.</p></main></body></html>`;await services.sendEmail(offer.customer_email,subject,html,`Your private 24-hour offer: ${offerUrl}`,{idempotencyKey:`waitlist-offer-${offer.id}`});await env.BOOKINGS_DB.batch([env.BOOKINGS_DB.prepare(`UPDATE special_event_waitlist_offers SET status='SENT',sent_at=CURRENT_TIMESTAMP,dispatch_payload=NULL WHERE id=? AND status='APPROVED'`).bind(offer.id),env.BOOKINGS_DB.prepare(`INSERT INTO special_event_waitlist_audit(id,entry_id,product_id,action,actor,reason) SELECT ?,w.id,w.product_id,'OFFER_SENT',?,? FROM special_event_waitlist_entries w WHERE w.id=? AND changes()=1`).bind(crypto.randomUUID(),actor,reason,offer.entry_id)]);return json({ok:true,status:'SENT'});
   }
   return json({error:'Unsupported waiting-list action.'},400);
 }
 
 export async function expireEventWaitlistOffers(env){
-  return env.BOOKINGS_DB.prepare(`UPDATE special_event_waitlist_offers SET status='EXPIRED' WHERE status IN ('APPROVED','SENT','CHECKOUT') AND expires_at<=strftime('%Y-%m-%dT%H:%M:%fZ','now')`).run();
+  return env.BOOKINGS_DB.prepare(`UPDATE special_event_waitlist_offers SET status='EXPIRED',dispatch_payload=NULL WHERE status IN ('APPROVED','SENT','CHECKOUT') AND expires_at<=strftime('%Y-%m-%dT%H:%M:%fZ','now') AND NOT EXISTS(SELECT 1 FROM special_event_bookings b WHERE b.hold_id=special_event_waitlist_offers.hold_id AND b.status IN ('PENDING','PAID'))`).run();
 }
