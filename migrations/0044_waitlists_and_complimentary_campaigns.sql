@@ -77,6 +77,14 @@ BEGIN
         +COALESCE((SELECT SUM(hd.places) FROM special_event_hold_days hd JOIN special_event_holds h ON h.id=hd.hold_id WHERE hd.day_id=d.id AND h.status='ACTIVE' AND h.expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now')),0)
         >d.capacity
   ) THEN RAISE(ABORT,'WAITLIST_SHARED_CAPACITY') END;
+  SELECT CASE WHEN EXISTS(
+    SELECT 1 FROM special_event_ticket_products p JOIN special_events e ON e.id=p.event_id
+    WHERE p.id=NEW.product_id AND p.includes_saturday_evening=1
+      AND (e.saturday_evening_capacity IS NULL OR NEW.quantity
+        +COALESCE((SELECT SUM(b.quantity) FROM special_event_bookings b JOIN special_event_ticket_products bp ON bp.id=b.product_id WHERE b.event_id=e.id AND b.status='PAID' AND bp.includes_saturday_evening=1),0)
+        +COALESCE((SELECT SUM(h.quantity) FROM special_event_holds h JOIN special_event_ticket_products hp ON hp.id=h.product_id WHERE h.event_id=e.id AND h.status='ACTIVE' AND h.expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now') AND hp.includes_saturday_evening=1),0)
+        >e.saturday_evening_capacity)
+  ) THEN RAISE(ABORT,'WAITLIST_EVENING_CAPACITY') END;
 END;
 
 CREATE TRIGGER special_event_waitlist_offer_inventory

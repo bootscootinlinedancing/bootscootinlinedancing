@@ -25,7 +25,7 @@ db.exec(`PRAGMA foreign_keys=ON;
   CREATE TABLE customers(id TEXT PRIMARY KEY,name TEXT NOT NULL,email TEXT NOT NULL UNIQUE,updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
   CREATE TABLE customer_email_identities(id TEXT PRIMARY KEY,customer_id TEXT NOT NULL REFERENCES customers(id),normalized_email TEXT NOT NULL UNIQUE,status TEXT NOT NULL DEFAULT 'ACTIVE');`);
 db.exec(readFileSync(new URL('../migrations/0032_special_events.sql',import.meta.url),'utf8'));
-db.exec(`CREATE TABLE waiting_list(id TEXT PRIMARY KEY);`);
+db.exec(`CREATE TABLE waiting_list(id TEXT PRIMARY KEY,class_id TEXT,customer_email TEXT,ticket_product_code TEXT,status TEXT);`);
 db.exec(readFileSync(new URL('../migrations/0044_waitlists_and_complimentary_campaigns.sql',import.meta.url),'utf8'));
 db.exec(readFileSync(new URL('../migrations/0033_johnny_programme_times.sql',import.meta.url),'utf8'));
 db.exec(readFileSync(new URL('../migrations/0034_johnny_owner_decisions.sql',import.meta.url),'utf8'));
@@ -177,7 +177,7 @@ assert(generatedLink,'HQ must generate the authoritative version parameter for p
 assert.match(ranchSource,/protectedSpecialEventMediaUrl\(event\.promo_video_url\)/,'HQ must use its Access-protected Draft media route');
 const eventPageSource=readFileSync(new URL('../special-event-page.js',import.meta.url),'utf8');
 assert.match(eventPageSource,/\/ranch\/api\/admin\/special-event-media\?/,'Draft preview must use its Access-protected media route');
-const workerSource=readFileSync(new URL('../_worker.js',import.meta.url),'utf8').replace(/^import .*special-events\.js';\s*/m,'').replaceAll("'./payment-reconciliation.js'",JSON.stringify(new URL('../payment-reconciliation.js',import.meta.url).href));
+const workerSource=readFileSync(new URL('../_worker.js',import.meta.url),'utf8').replace(/^import .*special-events\.js';\s*/m,'').replaceAll("'./payment-reconciliation.js'",JSON.stringify(new URL('../payment-reconciliation.js',import.meta.url).href)).replaceAll("'./event-waiting-list-api.js'",JSON.stringify(new URL('../event-waiting-list-api.js',import.meta.url).href));
 const specialSource=readFileSync(new URL('../special-events.js',import.meta.url),'utf8').replace(/^import .*payment-reconciliation\.js';\s*/m,'').replace(/^export /gm,'');
 const worker=await import(`data:text/javascript;base64,${Buffer.from(`${specialSource}\n${workerSource}`).toString('base64')}`);
 response=await worker.default.fetch(new Request('https://example.test/api/admin/special-events?id=special-event-johnny-rossato-2027',{method:'PATCH',headers:{'content-type':'application/json'},body:JSON.stringify({action:'UPDATE_ALLOCATION',product_id:'johnny-early-weekend',allocation:40,reason:'Unauthorised fixture'})}),env,{waitUntil(){}});assert.equal(response.status,401,'allocation management must remain owner-only');

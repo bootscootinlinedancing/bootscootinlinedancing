@@ -3,7 +3,7 @@ import {readFileSync,readdirSync} from 'node:fs';
 import {DatabaseSync} from 'node:sqlite';
 const backup=process.argv[2];if(!backup)throw new Error('Supply a local SQL backup; never a remote database.');
 const special=readFileSync(new URL('../special-events.js',import.meta.url),'utf8').replace(/^import .*payment-reconciliation\.js';\s*/m,'').replace(/^export /gm,'');
-const source=special+'\n'+readFileSync(new URL('../_worker.js',import.meta.url),'utf8').replace(/^import .*special-events\.js';\s*/m,'').replaceAll("'./payment-reconciliation.js'",JSON.stringify(new URL('../payment-reconciliation.js',import.meta.url).href));
+const source=special+'\n'+readFileSync(new URL('../_worker.js',import.meta.url),'utf8').replace(/^import .*special-events\.js';\s*/m,'').replaceAll("'./payment-reconciliation.js'",JSON.stringify(new URL('../payment-reconciliation.js',import.meta.url).href)).replaceAll("'./event-waiting-list-api.js'",JSON.stringify(new URL('../event-waiting-list-api.js',import.meta.url).href));
 const names=['applySumUpCheckoutState','enqueueBookingConfirmation','processBookingConfirmations','memberSession','createMemberSession','createMemberEmailToken','memberSha256Hex','passwordHash','resolveCustomerIdentity','anniversaryInventory','reconcileClassSold','deliverBookingNotification','sendMerchConfirmation'];
 const mod=await import(`data:text/javascript;base64,${Buffer.from(source+'\nexport {'+names.join(',')+'};').toString('base64')}`);
 let passed=0,fetchCalls=[];

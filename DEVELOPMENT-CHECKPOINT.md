@@ -3,5 +3,7 @@
 - Verified GitHub main: `27adca1421025663658f72e5646fbb4f89197a0d`.
 - Recovered the draft by replaying retained Codex patches in a persistent checkout. This is a recovery checkpoint, not a release candidate.
 - Recovered the migration, customer registration and offer pages/scripts, HQ views, protected routes, complimentary preview and checkout hooks, and focused regression tests.
-- Outstanding: restore mechanical test loader edits; run unchanged-baseline and patched payment suites; verify atomic offer/checkout, shared evening capacity, expiry and entitlement races; complete HQ and browser validation.
+- Restored test loader edits. The unchanged baseline passed payment concurrency on Node 26.8.1; the recovered fixture failed because it did not apply migration 0044. With its minimal schema updated, the same test passes.
+- Full validation passed 54 scripts and 20 suites. Added a fail-closed Saturday evening capacity check to the migration and reran the focused waitlist suite.
+- Outstanding: verify offer dispatch retries and checkout atomicity, expiry during in-flight payments, race-safe complimentary revocation/restoration, complete regular-class and reusable HQ flows, and desktop/mobile browser journeys. Do not deploy with these gates open.
 - No production migration, deployment, additional Saturday inventory, or campaign dispatch is authorised by this checkpoint. Keep campaign preview-only.

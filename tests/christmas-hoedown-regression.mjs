@@ -5,7 +5,7 @@ import {createHash} from 'node:crypto';
 const root=new URL('../',import.meta.url);
 const schema=readFileSync(new URL('fixtures/schema-only-20261112.sql',import.meta.url),'utf8');
 const migration=readFileSync(new URL('../migrations/0042_christmas_hoedown.sql',import.meta.url),'utf8');
-const source=readFileSync(new URL('../_worker.js',import.meta.url),'utf8').replaceAll("'./special-events.js'",JSON.stringify(new URL('../special-events.js',import.meta.url).href)).replaceAll("'./payment-reconciliation.js'",JSON.stringify(new URL('../payment-reconciliation.js',import.meta.url).href));
+const source=readFileSync(new URL('../_worker.js',import.meta.url),'utf8').replaceAll("'./special-events.js'",JSON.stringify(new URL('../special-events.js',import.meta.url).href)).replaceAll("'./payment-reconciliation.js'",JSON.stringify(new URL('../payment-reconciliation.js',import.meta.url).href)).replaceAll("'./event-waiting-list-api.js'",JSON.stringify(new URL('../event-waiting-list-api.js',import.meta.url).href));
 const mod=await import(`data:text/javascript;base64,${Buffer.from(source+'\nexport {classTicketProducts,resolveTicketProduct,bookingConfirmationPayload,bookingActionLinks,bookingCalendar,applySumUpCheckoutState,bookingWithClass};').toString('base64')}`);
 const db=new DatabaseSync(':memory:');db.exec(schema);for(const name of ['0038_confirmation_dispatch_reliability.sql','0039_payment_reconciliation.sql']){const file=new URL('../migrations/'+name,import.meta.url);if(existsSync(file))db.exec(readFileSync(file,'utf8'))}db.exec('PRAGMA foreign_keys=ON');db.exec("INSERT INTO booking_confirmation_policy(id,eligible_paid_from,delivery_enabled) VALUES(1,'2026-01-01',0)");db.exec(migration);db.exec(migration);
 const id=mod.CHRISTMAS_HOEDOWN.id;

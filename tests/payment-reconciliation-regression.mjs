@@ -21,8 +21,10 @@ CREATE TABLE anniversary_ticket_adjustments(event_id TEXT,release_id TEXT,places
 CREATE TABLE anniversary_guest_list(event_id TEXT,places INTEGER,status TEXT);
 CREATE TABLE fixture_confirmations(booking_id TEXT PRIMARY KEY);
 CREATE TABLE booking_confirmation_jobs(booking_id TEXT PRIMARY KEY);
+CREATE TABLE waiting_list(id TEXT PRIMARY KEY,class_id TEXT,customer_email TEXT,ticket_product_code TEXT,status TEXT);
 INSERT INTO classes(id,status,capacity) VALUES('regular','open',3);INSERT INTO customers VALUES('customer','Synthetic','synthetic@example.test');`);
 for(const file of ['0032_special_events.sql','0033_johnny_programme_times.sql','0034_johnny_owner_decisions.sql','0038_confirmation_dispatch_reliability.sql','0039_payment_reconciliation.sql'])db.exec(readFileSync(new URL('../migrations/'+file,import.meta.url),'utf8'));
+db.exec(readFileSync(new URL('../migrations/0044_waitlists_and_complimentary_campaigns.sql',import.meta.url),'utf8'));
 db.exec(`UPDATE special_events SET saturday_evening_capacity=20;UPDATE special_event_days SET capacity=20;UPDATE special_event_ticket_products SET allocation=20;`);
 let failAttendeeBatch=false;
 const prepare=(sql,params=[])=>({sql,params,bind(...v){return prepare(sql,v)},async first(){return db.prepare(sql).get(...params)||null},async all(){return {results:db.prepare(sql).all(...params)}},async run(){return {meta:db.prepare(sql).run(...params)}}});

@@ -10,7 +10,7 @@ const schema=JSON.parse(readFileSync(process.argv[2],'utf8'))[0];
 assert(schema.every(row=>['table','index','trigger'].includes(row.type)));
 let source=readFileSync(new URL('../_worker.js',import.meta.url),'utf8')
   .replaceAll("'./special-events.js'",JSON.stringify(new URL('../special-events.js',import.meta.url).href))
-  .replaceAll("'./payment-reconciliation.js'",JSON.stringify(new URL('../payment-reconciliation.js',import.meta.url).href));
+  .replaceAll("'./payment-reconciliation.js'",JSON.stringify(new URL('../payment-reconciliation.js',import.meta.url).href)).replaceAll("'./event-waiting-list-api.js'",JSON.stringify(new URL('../event-waiting-list-api.js',import.meta.url).href));
 const mod=await import(`data:text/javascript;base64,${Buffer.from(source+'\nexport {applySumUpCheckoutState,processBookingConfirmations,runProtectedEmailAutomations,sumUpWebhook,bookingStatus};').toString('base64')}`);
 const sqlFile=name=>readFileSync(new URL('../migrations/'+name,import.meta.url),'utf8');
 const originalFetch=globalThis.fetch;
