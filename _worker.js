@@ -4254,11 +4254,11 @@ async function cancelBooking(request,env){
   ]);
   if(hours>=24&&booking.promo_code){
     const code=await env.BOOKINGS_DB.prepare(`SELECT pc.id,pc.issued_reason,e.id entitlement_id,e.campaign_id FROM promotion_codes pc LEFT JOIN complimentary_admission_entitlements e ON e.promotion_code_id=pc.id WHERE pc.code=?`).bind(booking.promo_code).first();
-    if(code?.issued_reason==='COMPLIMENTARY_CLASS')await env.BOOKINGS_DB.batch([
-      env.BOOKINGS_DB.prepare(`DELETE FROM promotion_redemptions WHERE promotion_code_id=? AND booking_id=?`).bind(code.id,booking.id),
-      env.BOOKINGS_DB.prepare(`UPDATE promotion_codes SET active=1 WHERE id=? AND NOT EXISTS(SELECT 1 FROM promotion_redemptions WHERE promotion_code_id=?)`).bind(code.id,code.id),
-      env.BOOKINGS_DB.prepare(`UPDATE complimentary_admission_entitlements SET status='ISSUED',redemption_booking_id=NULL WHERE id=? AND redemption_booking_id=?`).bind(code.entitlement_id,booking.id),
-      env.BOOKINGS_DB.prepare(`INSERT INTO complimentary_admission_audit(id,campaign_id,entitlement_id,action,actor,reason,metadata_json) VALUES(?,?,?,'RESTORED',?,'Eligible booking cancellation restored the single-use admission.',?)`).bind(crypto.randomUUID(),code.campaign_id,code.entitlement_id,booking.customer_email,JSON.stringify({booking_id:booking.id}))
+    if(code?.issued_reason==='COMPLIMENTARY_CLASS'&&code.entitlement_id)await env.BOOKINGS_DB.batch([
+      env.BOOKINGS_DB.prepare(`DELETE FROM promotion_redemptions WHERE promotion_code_id=? AND booking_id=? AND EXISTS(SELECT 1 FROM complimentary_admission_entitlements WHERE id=? AND status='REDEEMED' AND redemption_booking_id=?)`).bind(code.id,booking.id,code.entitlement_id,booking.id),
+      env.BOOKINGS_DB.prepare(`UPDATE promotion_codes SET active=1 WHERE id=? AND NOT EXISTS(SELECT 1 FROM promotion_redemptions WHERE promotion_code_id=?) AND EXISTS(SELECT 1 FROM complimentary_admission_entitlements WHERE id=? AND status='REDEEMED' AND redemption_booking_id=?)`).bind(code.id,code.id,code.entitlement_id,booking.id),
+      env.BOOKINGS_DB.prepare(`UPDATE complimentary_admission_entitlements SET status='ISSUED',redemption_booking_id=NULL WHERE id=? AND status='REDEEMED' AND redemption_booking_id=?`).bind(code.entitlement_id,booking.id),
+      env.BOOKINGS_DB.prepare(`INSERT INTO complimentary_admission_audit(id,campaign_id,entitlement_id,action,actor,reason,metadata_json) SELECT ?,?,?,'RESTORED',?,'Eligible booking cancellation restored the single-use admission.',? WHERE changes()=1`).bind(crypto.randomUUID(),code.campaign_id,code.entitlement_id,booking.customer_email,JSON.stringify({booking_id:booking.id}))
     ]);
   }
   await reconcileClassSold(env,booking.class_id);
@@ -8164,7 +8164,7 @@ async function adminComplimentaryCampaign(request,env){
   const actor=check.state.email||'hq';
   const sourceRows=await env.BOOKINGS_DB.prepare(`SELECT a.id attendee_id,a.booking_id,a.snapshot_name attendee_name,a.snapshot_email attendee_email,b.reference,b.customer_name,b.customer_email,b.quantity,b.payment_provider,b.amount_pence
     FROM booking_attendees a JOIN bookings b ON b.id=a.booking_id
-    WHERE b.class_id=? AND b.status='PAID' AND COALESCE(a.attendance_status,'EXPECTED')<>'CANCELLED'
+    WHERE b.class_id=? AND b.status='PAID' AND COALESCE(b.refund_status,'')<>'REFUNDED' AND COALESCE(a.attendance_status,'EXPECTED')<>'CANCELLED'
     ORDER BY b.created_at,a.place_number,a.id`).bind(COMPLIMENTARY_SOURCE_CLASS).all();
   const source=sourceRows.results||[];
   const eligible=source.filter(row=>emailOk(complimentaryRecipientEmail(row)));
