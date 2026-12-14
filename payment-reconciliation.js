@@ -108,5 +108,22 @@ export async function reconciliationWarnings(env){
   if(!reconciliationEnabled(env))return [];
   const jobs=(await env.BOOKINGS_DB.prepare(`SELECT kind,booking_id,checkout_id,code,updated_at FROM payment_reconciliation_jobs WHERE state='REVIEW' OR (state='WAIT' AND updated_at<datetime('now','-30 minutes')) ORDER BY updated_at LIMIT 50`).all()).results||[];
   const incomplete=(await env.BOOKINGS_DB.prepare(`SELECT 'special' kind,b.id booking_id,b.provider_checkout_id checkout_id,'PAYMENT_PAID_FULFILMENT_REVIEW' code,b.paid_at updated_at FROM special_event_bookings b WHERE b.status='PAID' AND b.payment_provider='SUMUP' AND ((SELECT COUNT(*) FROM special_event_attendees a WHERE a.booking_id=b.id AND a.status='ACTIVE')<>b.quantity OR NOT EXISTS(SELECT 1 FROM special_event_confirmation_outbox o WHERE o.booking_id=b.id)) LIMIT 25`).all()).results||[];
-  return [...jobs,...incomplete];
+  const unresolved=(await env.BOOKINGS_DB.prepare(`SELECT 'special' kind,id booking_id,reference, NULL checkout_id,'PAYMENT_CHECKOUT_REFERENCE_REVIEW' code,updated_at FROM special_event_bookings WHERE hold_id LIKE 'wait-%' AND status='PENDING' AND provider_checkout_id IS NULL ORDER BY created_at LIMIT 25`).all()).results||[];
+  return [...unresolved,...jobs,...incomplete];
+}
+
+export async function recoverWaitlistCheckout(env,{list,retrieve,special}){
+  if(!reconciliationEnabled(env))return;
+  const row=await env.BOOKINGS_DB.prepare(`SELECT * FROM special_event_bookings WHERE hold_id LIKE 'wait-%' AND status='PENDING' AND provider_checkout_id IS NULL AND updated_at<=datetime('now','-1 minute') ORDER BY updated_at,id LIMIT 1`).first();
+  if(!row)return;
+  // Rotate unresolved rows so one absent reference cannot starve the queue.
+  const claim=await env.BOOKINGS_DB.prepare(`UPDATE special_event_bookings SET updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='PENDING' AND provider_checkout_id IS NULL AND updated_at=?`).bind(row.id,row.updated_at).run();
+  if(!Number(claim.meta?.changes))return;
+  const matches=await list(row.reference);
+  if(!Array.isArray(matches)||matches.length!==1||matches[0]?.checkout_reference!==row.reference||typeof matches[0]?.id!=='string'||!matches[0].id)return;
+  const checkout=await retrieve('special',matches[0].id);
+  const candidate={...row,provider_checkout_id:matches[0].id};
+  verifiedTransaction(candidate,checkout,env.SUMUP_MERCHANT_CODE);
+  const attached=await env.BOOKINGS_DB.prepare(`UPDATE special_event_bookings SET provider_checkout_id=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='PENDING' AND provider_checkout_id IS NULL`).bind(candidate.provider_checkout_id,row.id).run();
+  if(Number(attached.meta?.changes)&&['PAID','FAILED','EXPIRED'].includes(checkout.status))await special(candidate,checkout);
 }

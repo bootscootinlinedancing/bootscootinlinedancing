@@ -654,9 +654,8 @@ export async function createSpecialEventReservation(request,env,services,options
     return response({ok:true,reference,status:'PENDING',checkout_url:checkoutUrl,owner_payment_test:ownerPaymentTest},201);
   }catch(error){
     if(options.waitingHold){
-      // Only fail this attempt. A competing request may already own the hold.
-      await env.BOOKINGS_DB.prepare(`UPDATE special_event_bookings SET status='FAILED',updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='PENDING' AND provider_checkout_id IS NULL`).bind(bookingId).run().catch(()=>{});
-      return response({error:'The secure checkout could not be opened. Contact Boot Scootin’ if you already started payment.'},502);
+      // The provider may have created a checkout even when its response was lost.
+      return response({error:'We could not confirm that checkout opened. Your place remains reserved while we check. Please contact Boot Scootin’ with your reference rather than trying another payment.',reference},502);
     }
     const failureStatements=[
       env.BOOKINGS_DB.prepare(`UPDATE special_event_bookings SET status='FAILED',updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='PENDING'`).bind(bookingId),

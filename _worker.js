@@ -1,4 +1,4 @@
-import {fulfilVerifiedPayment,runBoundedReconciliation,reconciliationWarnings,reconciliationEnabled,paymentFulfilmentFence,paymentFulfilmentCommit} from './payment-reconciliation.js';
+import {fulfilVerifiedPayment,runBoundedReconciliation,reconciliationWarnings,reconciliationEnabled,paymentFulfilmentFence,paymentFulfilmentCommit,recoverWaitlistCheckout} from './payment-reconciliation.js';
 import {adminSpecialEvents,publicSpecialEvents,createSpecialEventReservation,applySpecialEventCheckoutState,verifySpecialEventCheckout,processSpecialEventConfirmations,sendSpecialEventConfirmationDeliveryTest,specialEventDocumentUpload,specialEventDocumentDownload,specialEventArtworkUpload,specialEventArtwork,specialEventMediaUpload,specialEventMedia,specialEventMediaMultipartStart,specialEventMediaMultipartPart,specialEventMediaMultipartComplete} from './special-events.js';
 import {publicEventWaitlist,publicEventWaitlistOffer,adminEventWaitlist,expireEventWaitlistOffers} from './event-waiting-list-api.js';
 
@@ -6698,11 +6698,16 @@ async function runPaymentReconciliation(request,env){
   const provided=String(request.headers.get('authorization')||'').replace(/^Bearer /i,'');
   if(!expected||!await secureSecretMatch(provided,expected))return json({error:'Not authorised.'},401);
   try{
-    const result=await runBoundedReconciliation(env,{
+    const services={
       retrieve:(kind,id)=>retrieveSumUpCheckout(env,id,kind==='special'?'SUMUP_SPECIAL_EVENTS_API_KEY':'SUMUP_API_KEY'),
       regular:(booking,checkout)=>applySumUpCheckoutState(env,booking,checkout,'SUMUP_SCHEDULED_RECOVERY'),
       special:async(booking,checkout)=>{await applySpecialEventCheckoutState(env,booking,checkout);await processSpecialEventConfirmations(env,(to,subject,html,text,options)=>sendTransactionalEmail(env,to,subject,html,text,'events',options),1,{bookingId:booking.id});}
-    });
+    };
+    const result=await runBoundedReconciliation(env,services);
+    await recoverWaitlistCheckout(env,{...services,list:async reference=>{
+      const response=await specialEventSumUpFetch(env,`/v0.1/checkouts?checkout_reference=${encodeURIComponent(reference)}`);
+      return response.ok?response.json():null;
+    }}).catch(()=>console.warn('WAITLIST_CHECKOUT_REFERENCE_REVIEW'));
     return json({ok:true,...result});
   }catch{return json({error:'Payment reconciliation unavailable; inspect HQ. No provider error is treated as failed payment.'},503);}
 }
