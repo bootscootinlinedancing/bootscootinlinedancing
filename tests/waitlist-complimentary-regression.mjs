@@ -53,6 +53,20 @@ let reservationBody=null;const offerCheckout=await publicEventWaitlistOffer(new 
 const currentExpiry=db.prepare(`SELECT expires_at FROM special_event_waitlist_offers WHERE entry_id=?`).get(queueEntry.id).expires_at;db.prepare(`UPDATE special_event_waitlist_offers SET expires_at='2001-01-01T00:00:00.000Z' WHERE entry_id=?`).run(queueEntry.id);await expireEventWaitlistOffers(env);assert.equal(db.prepare(`SELECT status FROM special_event_waitlist_offers WHERE entry_id=?`).get(queueEntry.id).status,'EXPIRED');assert(currentExpiry>'2026-01-01');
 
 const worker=readFileSync(new URL('../_worker.js',import.meta.url),'utf8');
+const leave=()=>publicEventWaitlist(new Request(`https://example.test/api/event-waiting-list?token=${manageToken}`,{method:'DELETE',headers:{origin:'https://example.test'}}),env);
+assert.equal((await leave()).status,409,'expired entry cannot be withdrawn');
+const joinAgain=await publicEventWaitlist(new Request('https://example.test/api/event-waiting-list',{method:'POST',headers:{origin:'https://example.test','content-type':'application/json'},body:JSON.stringify({product_id:'product',name:'Queue Customer',email:'queue@example.test',quantity:1})}),env,async()=>{});
+assert.equal(joinAgain.status,201);
+const leaveUrl=new URL((await joinAgain.json()).manage_url);
+const remove=()=>publicEventWaitlist(new Request(`https://example.test/api/event-waiting-list${leaveUrl.search}`,{method:'DELETE',headers:{origin:'https://example.test'}}),env);
+assert.equal((await remove()).status,200);
+assert.equal((await remove()).status,200);
+assert.equal(db.prepare("SELECT count(*) n FROM special_event_waitlist_audit WHERE action='WITHDRAWN'").get().n,1);
+const ranchSource=readFileSync(new URL('../ranch.js',import.meta.url),'utf8');
+const csvSource=ranchSource.slice(ranchSource.indexOf('function waitlistCsvCell('),ranchSource.indexOf('function renderWaitingListAdmin('));
+const csvCell=Function(csvSource+';return waitlistCsvCell;')();
+assert.equal(csvCell('=1+1'),"\"'=1+1\"");
+assert.equal(csvCell('A "quoted" name'),'"A ""quoted"" name"');
 db.exec(`
   INSERT INTO customers(id,name,email) VALUES('payer','Synthetic payer','payer@example.test');
   INSERT INTO special_event_waitlist_entries(id,product_id,customer_name,customer_email,requested_quantity,manage_token_hash) VALUES('payer-entry','product','Synthetic payer','payer@example.test',1,'payer-manage');
