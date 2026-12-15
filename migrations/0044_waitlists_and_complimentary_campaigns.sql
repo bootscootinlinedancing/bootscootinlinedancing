@@ -181,6 +181,18 @@ CREATE UNIQUE INDEX complimentary_source_attendee_unique
   ON complimentary_admission_entitlements(campaign_id,source_attendee_id)
   WHERE source_attendee_id IS NOT NULL;
 
+-- A checkout can reserve several independent entitlements. The partial index
+-- allows a restored entitlement to be used again without deleting its history.
+CREATE TABLE complimentary_checkout_claims (
+  booking_id TEXT NOT NULL REFERENCES bookings(id),
+  entitlement_id TEXT NOT NULL REFERENCES complimentary_admission_entitlements(id),
+  discount_pence INTEGER NOT NULL CHECK(discount_pence>0),
+  status TEXT NOT NULL DEFAULT 'HELD' CHECK(status IN ('HELD','REDEEMED','RELEASED','RESTORED')),
+  PRIMARY KEY(booking_id,entitlement_id)
+);
+CREATE UNIQUE INDEX complimentary_checkout_active_claim
+ON complimentary_checkout_claims(entitlement_id) WHERE status IN ('HELD','REDEEMED');
+
 CREATE TABLE complimentary_admission_audit (
   id TEXT PRIMARY KEY,
   campaign_id TEXT NOT NULL REFERENCES complimentary_admission_campaigns(id),
