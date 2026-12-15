@@ -126,4 +126,22 @@ assert.match(worker,/COMPLIMENTARY_CAMPAIGN_ID='complimentary-2026-12-11'/);
 assert.match(worker,/send_enabled:false/);
 assert.doesNotMatch(worker,/action==='SEND_COMPLIMENTARY_CAMPAIGN'/);
 
+db.exec(readFileSync(new URL('../migrations/0045_regular_class_waitlist.sql',import.meta.url),'utf8'));
+db.exec(`INSERT INTO classes(id,title,venue,location,starts_at,capacity,price_pence,status)
+VALUES('regular','Synthetic Friday','Local','Local','2099-05-08T18:00:00Z',1,800,'open');
+INSERT INTO waiting_list(id,class_id,customer_name,customer_email,quantity,created_at) VALUES
+('regular-first','regular','First Dancer','first@example.test',1,'2026-01-01'),
+('regular-next','regular','Next Dancer','next@example.test',1,'2026-01-02');
+INSERT INTO bookings(id,reference,class_id,customer_name,customer_email,quantity,amount_pence,status,paid_at)
+VALUES('cancelled-source','BS-SYNTHETIC-CANCELLED','regular','Cancelled Dancer','cancelled@example.test',1,800,'CANCELLED',CURRENT_TIMESTAMP);
+INSERT INTO booking_holds(id,class_id,quantity,expires_at) VALUES('regular-hold','regular',1,'2099-05-07T18:00:00Z');
+`);
+const offerRegular=db.prepare("INSERT INTO regular_class_waitlist_offers(id,waiting_id,cancellation_booking_id,hold_id,quantity,token_hash,expires_at,actor,reason) VALUES(?,?,'cancelled-source','regular-hold',1,?,'2099-05-07T18:00:00Z','test','synthetic cancellation')");
+assert.throws(()=>offerRegular.run('skipped','regular-next','skip-token'),/REGULAR_WAITLIST_RESERVATION_NOT_AVAILABLE/);
+offerRegular.run('regular-offer','regular-first','first-token');
+assert.equal(db.prepare("SELECT status FROM waiting_list WHERE id='regular-first'").get().status,'OFFERED');
+db.exec("UPDATE regular_class_waitlist_offers SET status='DECLINED' WHERE id='regular-offer'");
+assert.equal(db.prepare("SELECT julianday(expires_at)<=julianday('now') expired FROM booking_holds WHERE id='regular-hold'").get().expired,1);
+assert.equal(db.prepare("SELECT status FROM waiting_list WHERE id='regular-first'").get().status,'CANCELLED');
+
 console.log('PASS duplicate queue protection, transactional confirmation, cancellation-only inventory, FIFO offer approval/dispatch, private email verification, expiry release, complimentary one-ticket scope and campaign no-send guard.');

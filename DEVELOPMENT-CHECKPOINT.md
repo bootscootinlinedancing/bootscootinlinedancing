@@ -1,5 +1,7 @@
 # Waiting list and complimentary admission development
 
+- Regular Friday invitation schema `0045` now enforces a same-class, same-ticket paid cancellation, FIFO, cancellation quantity and shared capacity inside the DB transaction. Synthetic test verifies skip rejection and decline release. Not wired yet: HQ approval/dispatch actions, private token checkout, expiry processing and recovery. Do not deploy schema or expose routes before those are verified.
+
 - Freeze verification: synthetic Worker tests passed concurrent group checkout (one winner), cancellation and separate £0 rebooking on two dates, and concurrent reference recovery followed by delayed capture and duplicate callbacks with one confirmation job. Fixed purchaser greetings for fallback recipients. Regular-class invitations (current promotion handles Sunday Sessions only), authenticated HQ/finance, and customer ticket/QR browser verification remain open.
 
 - Multi-code checkout can accept distinct recipient emails when all codes belong to one original paid group booking and the checkout email matches its purchaser. The atomic claim rechecks the attendee linkage. The four-place code ceiling matches regular checkout’s four-ticket ceiling. Mixed payments keep capacity and claims held while unresolved; scheduled recovery looks up the original reference without issuing a second checkout.
