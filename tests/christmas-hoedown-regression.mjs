@@ -57,6 +57,29 @@ assert.equal(free.status,201,await free.clone().text());
 const freeResult=await free.json();
 assert.equal(freeResult.total_pence,0);
 assert.equal(providerCalls.length,providerCount);
+for(const [quantity,number,expected] of [[2,2,0],[3,2,800],[4,4,0]]){
+  const email=`synthetic-multi-${quantity}@example.test`,codes=[];
+  for(let i=0;i<number;i++){
+    const key=`GROUP-${quantity}-${i}`;codes.push(key);
+    db.prepare("INSERT INTO promotion_codes(id,promotion_id,code,customer_email,issued_reason,active) VALUES(?,'synthetic-complimentary',?,?,'COMPLIMENTARY_CLASS',1)").run(key,key,email);
+    db.prepare("INSERT INTO complimentary_admission_entitlements(id,campaign_id,promotion_code_id,recipient_name,recipient_email) VALUES(?,'synthetic-campaign',?,'Synthetic Attendee',?)").run(key,key,email);
+  }
+  const result=await request('/api/class-reservations',{...freeBody,email,quantity,promo_code:'',promo_codes:codes});
+  assert.equal(result.status,201,await result.clone().text());
+  const payload=await result.json(),b=db.prepare('SELECT * FROM bookings WHERE reference=?').get(payload.reference);
+  assert.equal(b.amount_pence,expected);
+  assert.equal(b.status,expected?'PENDING':'PAID');
+  assert.equal(db.prepare('SELECT count(*) n FROM complimentary_checkout_claims WHERE booking_id=? AND status=?').get(b.id,expected?'HELD':'REDEEMED').n,number);
+  if(expected){
+    const checkout=checkouts.get(b.provider_checkout_id);
+    Object.assign(checkout,{status:'FAILED'});
+    assert.equal((await request('/api/sumup-webhook',{id:checkout.id,event_type:'CHECKOUT_STATUS_CHANGED'})).status,204);
+    assert.equal(db.prepare("SELECT count(*) n FROM complimentary_checkout_claims WHERE booking_id=? AND status='RELEASED'").get(b.id).n,number);
+  }else{
+    assert.equal((await request('/api/booking-cancel',{token:b.secure_token})).status,200);
+    assert.equal(db.prepare("SELECT count(*) n FROM complimentary_checkout_claims WHERE booking_id=? AND status='RESTORED'").get(b.id).n,number);
+  }
+}
 const freeBooking=db.prepare('SELECT * FROM bookings WHERE reference=?').get(freeResult.reference);
 assert.equal(freeBooking.status,'PAID');
 assert.equal(db.prepare('SELECT count(*) n FROM booking_attendees WHERE booking_id=?').get(freeBooking.id).n,1);
@@ -66,7 +89,8 @@ const refunded=await request('/api/booking-cancel',{token:freeResult.secure_toke
 assert.equal(refunded.status,200,await refunded.clone().text());
 assert.equal(db.prepare("SELECT status FROM complimentary_admission_entitlements WHERE id='synthetic-entitlement'").get().status,'ISSUED');
 assert.equal(db.prepare("SELECT active FROM promotion_codes WHERE id='synthetic-code'").get().active,1);
+const beforeRetry=providerCalls.length;
 assert.equal((await request('/api/class-reservations',freeBody)).status,201);
-assert.equal(providerCalls.length,providerCount);
+assert.equal(providerCalls.length,beforeRetry);
 if(process.env.CHRISTMAS_EVIDENCE){writeFileSync(`${process.env.CHRISTMAS_EVIDENCE}/synthetic-calendar.json`,JSON.stringify([event]));writeFileSync(`${process.env.CHRISTMAS_EVIDENCE}/synthetic-confirmation.html`,copy.html)}
 console.log('PASS Christmas draft seed/duplicates, unchanged flyer, £8-only tickets, synthetic checkout/payment callback, two attendees, one confirmation, full programme/venue/date/price and next-day calendar end. No real provider calls or emails.');

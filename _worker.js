@@ -3149,6 +3149,23 @@ async function issueWelcomePromotion(env,email){
   await env.BOOKINGS_DB.prepare(`INSERT OR IGNORE INTO promotion_codes(id,promotion_id,code,customer_email,issued_reason,max_uses,active) VALUES(?,'auto-welcome-10',?,?, 'WELCOME',1,1)`).bind(id,code,normalizedEmail).run();
   return env.BOOKINGS_DB.prepare(`SELECT id,code,expires_at FROM promotion_codes WHERE id=? AND lower(customer_email)=lower(?) AND issued_reason='WELCOME'`).bind(id,normalizedEmail).first();
 }
+async function validateCheckoutPromotions(env,body,context,quantity){
+  if(!Array.isArray(body.promo_codes))return validatePromotion(env,context);
+  const codes=body.promo_codes.map(normalisePromoCode);
+  if(!codes.length||codes.length>quantity||codes.length>4||codes.some(code=>!code)||new Set(codes).size!==codes.length||normalisePromoCode(body.promo_code||body.code||'')&&!codes.includes(normalisePromoCode(body.promo_code||body.code)))
+    return {valid:false,error:'Enter one distinct complimentary code per ticket. Other promotions cannot be combined.'};
+  const discounts=[];
+  for(const code of codes){
+    const result=await validatePromotion(env,{...context,code});
+    if(!result.valid)return result;
+    if(result.issued_reason!=='COMPLIMENTARY_CLASS')return {valid:false,error:'Only complimentary admissions can be combined.'};
+    const entitlement=await env.BOOKINGS_DB.prepare(`SELECT id FROM complimentary_admission_entitlements WHERE promotion_code_id=? AND status IN ('ISSUED','EMAILED') AND lower(recipient_email)=?`).bind(result.promotion_code_id,context.email).first();
+    if(!entitlement)return {valid:false,error:'A complimentary entitlement is unavailable.'};
+    discounts.push({code,entitlement_id:entitlement.id,discount_pence:result.discount_pence});
+  }
+  const discount_pence=discounts.reduce((total,row)=>total+row.discount_pence,0);
+  return {valid:true,promotion_name:'Complimentary Class Admission',discount_pence,total_pence:context.subtotal-discount_pence,discounts};
+}
 async function publicPromoValidate(request,env){
   await ensureBookingSchema(env); const body=await request.json().catch(()=>null); if(!body)return json({error:'The promo code request could not be read.'},400);
   const classRow=await env.BOOKINGS_DB.prepare(`SELECT * FROM classes WHERE id=?`).bind(clean(body.classId,120)).first(); if(!classRow)return json({error:'Choose a class first.'},404);
@@ -3160,7 +3177,7 @@ async function publicPromoValidate(request,env){
   if(resolved.error)return json({error:resolved.error},resolved.status);
   const unitPrice=anniversaryClass&&anniversary.current_release?Number(anniversary.current_release.price_pence):Number(resolved.product.price_pence);
   const quantity=Math.max(1,Math.min(4,Number(body.quantity)||1)); const subtotal=unitPrice*quantity;
-  const result=await validatePromotion(env,{code:body.code,email:clean(body.email,160).toLowerCase(),classId,subtotal,unitPrice,ticketProductCode:resolved.product.code,classStartsAt:classRow.starts_at,anniversary:anniversaryClass});
+  const result=await validateCheckoutPromotions(env,body,{code:body.code,email:clean(body.email,160).toLowerCase(),classId,subtotal,unitPrice,ticketProductCode:resolved.product.code,classStartsAt:classRow.starts_at,anniversary:anniversaryClass},quantity);
   return result.valid?json({ok:true,...result,subtotal_pence:subtotal}):json({error:result.error},400);
 }
 
@@ -3188,6 +3205,7 @@ async function createClassReservation(request, env) {
   const requestedWaitlist = clean(body.bookingMode, 20) === 'waitlist';
   const acceptsFewer = body.accepts_fewer===true||body.accepts_fewer==='on';
   const requestedPromoCode = normalisePromoCode(body.promo_code || '');
+  const hasPromo=requestedPromoCode||Array.isArray(body.promo_codes);
 
   if (!name || !emailOk(email) || !classId) {
     return json({ error: 'Please enter your full name, a valid email address and choose a class.' }, 400);
@@ -3208,7 +3226,7 @@ async function createClassReservation(request, env) {
 
   if (!classRow) return json({ error: 'This class is no longer open for booking.' }, 404);
 
-  if(isChristmasHoedown(classRow)&&requestedPromoCode)return json({error:'Christmas Hoedown admission is £8; promotion codes are not enabled for this event.'},409);
+  if(isChristmasHoedown(classRow)&&hasPromo)return json({error:'Christmas Hoedown admission is £8; promotion codes are not enabled for this event.'},409);
   const sundaySession=classRow.special_booking_format==='SUNDAY_SESSIONS';
   let sundayDetails=null;
   if(sundaySession){
@@ -3294,14 +3312,15 @@ async function createClassReservation(request, env) {
   const unitPrice = anniversaryRelease ? Number(anniversaryRelease.price_pence) : Number(product.price_pence);
   const originalAmount = sundaySession?sundayDetails.calculated_amount_pence:unitPrice * quantity;
   let promotion = null;
-  if(sundaySession&&requestedPromoCode)return json({error:'Promotion codes cannot be used with Sunday Sessions tickets.'},400);
-  if(requestedPromoCode){
-    promotion = await validatePromotion(env,{code:requestedPromoCode,email,classId,subtotal:originalAmount,unitPrice,ticketProductCode:ticketType,classStartsAt:classRow.starts_at,anniversary:anniversaryClass});
+  if(sundaySession&&hasPromo)return json({error:'Promotion codes cannot be used with Sunday Sessions tickets.'},400);
+  if(hasPromo){
+    promotion = await validateCheckoutPromotions(env,body,{code:requestedPromoCode,email,classId,subtotal:originalAmount,unitPrice,ticketProductCode:ticketType,classStartsAt:classRow.starts_at,anniversary:anniversaryClass},quantity);
     if(!promotion.valid)return json({error:promotion.error},400);
   }
   const discountPence = promotion?.discount_pence || 0;
   const amount = Math.max(0,originalAmount-discountPence);
   const paymentReady = sumUpConfigured(env);
+  if(promotion?.discounts&&amount>0&&!paymentReady)return json({error:'Online payment is unavailable. No codes were reserved.'},503);
   const holdId = crypto.randomUUID();
   const holdExpiry = new Date(Date.now() + 15 * 60 * 1000).toISOString();
 
@@ -3405,6 +3424,7 @@ async function createClassReservation(request, env) {
 
   try{
     const setupStatements=attendeeRows.map(row=>bookingAttendeeInsert(env,row));
+    for(const discount of promotion?.discounts||[])setupStatements.push(env.BOOKINGS_DB.prepare(`INSERT INTO complimentary_checkout_claims(booking_id,entitlement_id,discount_pence) VALUES(?,?,?)`).bind(id,discount.entitlement_id,discount.discount_pence));
     if(sundayDetails)setupStatements.push(sundaySessionDetailInsert(env,id,classId,sundayDetails));
     if(setupStatements.length)await env.BOOKINGS_DB.batch(setupStatements);
   }catch(error){
@@ -3436,7 +3456,7 @@ async function createClassReservation(request, env) {
       bookingConfirmationInsert(env,id)
     ]);
     await reconcileClassSold(env,classId);
-    if(promotion){
+    if(promotion&&!promotion.discounts){
       await env.BOOKINGS_DB.prepare(`INSERT OR IGNORE INTO promotion_redemptions(id,promotion_code_id,booking_id,customer_email,discount_pence) VALUES(?,?,?,?,?)`).bind(crypto.randomUUID(),promotion.promotion_code_id,id,email,discountPence).run();
       if(promotion.issued_reason==='COMPLIMENTARY_CLASS')await env.BOOKINGS_DB.prepare(`UPDATE complimentary_admission_entitlements SET status='REDEEMED',redemption_booking_id=? WHERE promotion_code_id=? AND status IN ('ISSUED','EMAILED')`).bind(id,promotion.promotion_code_id).run();
     }
@@ -3487,6 +3507,7 @@ async function createClassReservation(request, env) {
         }, 201);
       }
 
+      if(promotion?.discounts)return json({error:'Checkout could not be verified. Your admissions are reserved while we check; contact Boot Scootin’ with this reference.',reference},502);
       const providerMessage = clean(checkout?.message || checkout?.error_message || checkout?.error || '', 180);
       await env.BOOKINGS_DB.batch([
         env.BOOKINGS_DB.prepare(`UPDATE booking_holds SET expires_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?`).bind(holdId),
@@ -3501,6 +3522,7 @@ async function createClassReservation(request, env) {
         reference
       }, 502);
     } catch (error) {
+      if(promotion?.discounts)return json({error:'Checkout could not be verified. Your admissions are reserved while we check; contact Boot Scootin’ with this reference.',reference},502);
       await env.BOOKINGS_DB.batch([
         env.BOOKINGS_DB.prepare(`UPDATE booking_holds SET expires_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?`).bind(holdId),
         sundayDetails?env.BOOKINGS_DB.prepare(`UPDATE bookings SET status='FAILED',admin_notes='Payment provider unavailable; no payment was taken.' WHERE id=? AND status='PENDING'`).bind(id):env.BOOKINGS_DB.prepare(`DELETE FROM bookings WHERE id=?`).bind(id)
@@ -4199,6 +4221,7 @@ async function cancelBooking(request,env){
     return json({ok:true,idempotent:true,band:booking.cancellation_band||'',admission_restored:Boolean(restored?.restoration_ledger_id),message:restored?.restoration_ledger_id?'This booking was already cancelled and the admission was restored once.':'This booking was already cancelled. No additional admission was restored.'});
   }
   if(!['PENDING','PAID'].includes(booking.status))return json({error:'This booking can no longer be cancelled online.'},409);
+  if(booking.status==='PENDING'&&await env.BOOKINGS_DB.prepare(`SELECT 1 FROM complimentary_checkout_claims WHERE booking_id=? AND status='HELD' LIMIT 1`).bind(booking.id).first())return json({error:'This payment is still being checked. Please contact Boot Scootin’ before cancelling.'},409);
 
   const hours=(new Date(booking.starts_at)-new Date())/3600000;
   if(booking.payment_provider==='ADMISSION_REWARD'){

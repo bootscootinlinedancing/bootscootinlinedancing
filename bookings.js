@@ -236,6 +236,7 @@
     document.getElementById('selectedClassName').textContent=c.title;
     dialog.dataset.eventType=c.event_type||'';
     form.reset();
+    document.getElementById('extraPromoCodes')?.replaceChildren();
     updateGuestFields();
     document.getElementById('promoMessage').textContent='';document.getElementById('promoTotals').hidden=true;
     document.getElementById('classId').value=c.id;
@@ -284,8 +285,18 @@
     const box=document.getElementById('promoTotals');
     if(!result){box.hidden=true;box.innerHTML='';return;}
     box.innerHTML=`<strong><span>Original total</span><span>${money(result.subtotal_pence/100)}</span></strong><strong class="promo-success"><span>${esc(result.promotion_name||'Discount')}</span><span>−${money(result.discount_pence/100)}</span></strong><strong><span>Total to pay</span><span>${money(result.total_pence/100)}</span></strong>`;
+    if(result.discounts)box.innerHTML=`<strong><span>Original total</span><span>${money(result.subtotal_pence/100)}</span></strong>`+result.discounts.map((item,index)=>`<strong class="promo-success"><span>Complimentary admission ${index+1}</span><span>−${money(item.discount_pence/100)}</span></strong>`).join('')+`<strong><span>Total to pay</span><span>${money(result.total_pence/100)}</span></strong>`;
     box.hidden=false;
   }
+  const extraPromo=document.getElementById('extraPromoCodes');
+  const promoList=()=>[document.getElementById('promoCode'),...extraPromo.querySelectorAll('input')].map(input=>input.value.trim()).filter(Boolean);
+  document.getElementById('addPromoCode').addEventListener('click',()=>{
+    if(extraPromo.children.length>=3)return;
+    const label=document.createElement('label'), input=document.createElement('input');
+    label.textContent='Additional complimentary code ';
+    input.maxLength=48;input.autocomplete='off';label.append(input);extraPromo.append(label);input.focus();
+    input.addEventListener('input',()=>{appliedPromo=null;showPromoTotals(null);});
+  });
   async function applyPromo(){
     const code=document.getElementById('promoCode').value.trim();
     const msg=document.getElementById('promoMessage');
@@ -295,9 +306,10 @@
     if(!email){msg.textContent='Enter your email address first. Personal birthday and loyalty codes are linked to your email.';msg.className='form-message promo-error';return;}
     const button=document.getElementById('applyPromo');button.disabled=true;msg.textContent='Checking code…';
     try{
-      const r=await fetch('/api/promotions/validate',{method:'POST',headers:{'content-type':'application/json',Accept:'application/json'},body:JSON.stringify({code,email,classId:selectedClass.id,quantity:Number(form.elements.quantity.value||1),ticket_product_code:selectedTicketType()})});
+      const codes=promoList();
+      const r=await fetch('/api/promotions/validate',{method:'POST',headers:{'content-type':'application/json',Accept:'application/json'},body:JSON.stringify({code,...(codes.length>1?{promo_codes:codes}:{}),email,classId:selectedClass.id,quantity:Number(form.elements.quantity.value||1),ticket_product_code:selectedTicketType()})});
       const out=await readApiJson(r,'promotion-validation','This code could not be checked. Please try again.');if(!r.ok)throw new Error(out.error||'This code could not be applied.');
-      appliedPromo=out;document.getElementById('promoCode').value=out.code;msg.textContent=`✓ ${out.promotion_name} applied`;msg.className='form-message promo-success';showPromoTotals(out);
+      appliedPromo=out;if(out.code)document.getElementById('promoCode').value=out.code;msg.textContent=`✓ ${out.promotion_name} applied`;msg.className='form-message promo-success';showPromoTotals(out);
     }catch(error){appliedPromo=null;showPromoTotals(null);msg.textContent=error.message;msg.className='form-message promo-error';}
     finally{button.disabled=false;}
   }
@@ -311,6 +323,7 @@
     const button=document.getElementById('bookingSubmit');
     button.disabled=true;msg.textContent='Securing your place…';
     const data=Object.fromEntries(new FormData(form));
+    const codes=promoList();if(codes.length>1&&!isSundaySession())data.promo_codes=codes;
     if(isSundaySession()){
       const composition=sundayComposition();
       if(composition.adult_count<1){msg.textContent='Sunday Sessions bookings must include at least one responsible adult.';button.disabled=false;document.getElementById('sundayAdults').focus();return;}

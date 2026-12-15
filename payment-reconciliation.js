@@ -35,7 +35,7 @@ export async function fulfilVerifiedPayment(env,kind,booking,checkout,fulfil){
     const transaction=verifiedTransaction(current,checkout,env.SUMUP_MERCHANT_CODE);
     if(!transaction){
       // Only a provider-verified terminal result can release a pinned invitation.
-      if(kind==='special'&&String(current.hold_id||'').startsWith('wait-')&&['FAILED','EXPIRED'].includes(checkout.status)){
+      if(['FAILED','EXPIRED'].includes(checkout.status)&&await hasProtectedCheckout(db,kind,current)){
         await fulfil(current,checkout);
         return db.prepare(`SELECT * FROM ${table} WHERE id=?`).bind(current.id).first();
       }
@@ -62,6 +62,10 @@ export async function fulfilVerifiedPayment(env,kind,booking,checkout,fulfil){
     await paymentReview(env,kind,booking,code);
     throw Error(code);
   }finally{await db.prepare(`UPDATE payment_reconciliation_jobs SET lease_id=NULL,lease_until=NULL WHERE kind=? AND booking_id=? AND lease_id=?`).bind(kind,booking.id,lease).run();}
+}
+async function hasProtectedCheckout(db,kind,booking){
+  if(kind==='special')return String(booking.hold_id||'').startsWith('wait-');
+  return Boolean(await db.prepare(`SELECT 1 FROM complimentary_checkout_claims WHERE booking_id=? AND status='HELD' LIMIT 1`).bind(booking.id).first());
 }
 export async function runBoundedReconciliation(env,{retrieve,regular,special,limit=4}={}){
   if(!reconciliationEnabled(env))return {disabled:true};
@@ -90,7 +94,7 @@ export async function runBoundedReconciliation(env,{retrieve,regular,special,lim
         if(fresh?.status==='PAID'){summary.paid++;continue;}
       }
       if(['FAILED','EXPIRED'].includes(checkout.status)){
-        if(row.kind==='special'&&String(booking.hold_id||'').startsWith('wait-'))await special(booking,checkout);
+        if(await hasProtectedCheckout(db,row.kind,booking))await (row.kind==='special'?special:regular)(booking,checkout);
         await paymentReview(env,row.kind,booking,'PAYMENT_NOT_CAPTURED');summary.review++;continue;
       }
       throw Error('PROVIDER_PENDING');

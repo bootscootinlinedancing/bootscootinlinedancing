@@ -1,5 +1,7 @@
 # Waiting list and complimentary admission development
 
+- Multi-code checkout is wired to the booking form and Worker. Synthetic Worker routes exercise two and four free places, three places with one paid, payment failure, and eligible restoration. Mixed checkouts with uncertain creation retain claims for review; the dedicated reference-recovery and browser/finance paths still require follow-up before release.
+
 - Live SELECT-only Dec 11 reconciliation starts from paid purchases, including any with zero attendee records. Result: 12 bookings, 17 purchased places, 17 eligible attendee rows, 17 allocations, 13 addresses, 5 group bookings, 0 quantity or recipient exceptions and 0 writes. Named output is private and outside Git.
 - Added the schema for independent multi-code checkout claims and a unique active-claim constraint. This is foundational only: multi-code checkout is not wired or enabled. UI, atomic booking/settlement/cancellation integration, and outstanding browser release gates are still required.
 

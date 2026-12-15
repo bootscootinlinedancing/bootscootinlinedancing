@@ -192,6 +192,46 @@ CREATE TABLE complimentary_checkout_claims (
 );
 CREATE UNIQUE INDEX complimentary_checkout_active_claim
 ON complimentary_checkout_claims(entitlement_id) WHERE status IN ('HELD','REDEEMED');
+CREATE TRIGGER complimentary_checkout_reserve AFTER INSERT ON complimentary_checkout_claims
+BEGIN
+  UPDATE promotion_codes SET active=0 WHERE active=1 AND id=(
+    SELECT e.promotion_code_id FROM complimentary_admission_entitlements e JOIN bookings b ON b.id=NEW.booking_id
+    WHERE e.id=NEW.entitlement_id AND e.status IN ('ISSUED','EMAILED')
+      AND b.status='PENDING' AND lower(b.customer_email)=lower(e.recipient_email));
+  SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,'COMPLIMENTARY_CODE_UNAVAILABLE') END;
+END;
+CREATE TRIGGER complimentary_checkout_settle AFTER UPDATE OF status ON bookings
+WHEN OLD.status='PENDING' AND NEW.status='PAID'
+BEGIN
+  INSERT INTO promotion_redemptions(id,promotion_code_id,booking_id,customer_email,discount_pence)
+    SELECT NEW.id||':'||e.id,e.promotion_code_id,NEW.id,NEW.customer_email,c.discount_pence
+    FROM complimentary_checkout_claims c JOIN complimentary_admission_entitlements e ON e.id=c.entitlement_id
+    WHERE c.booking_id=NEW.id AND c.status='HELD';
+  UPDATE complimentary_admission_entitlements SET status='REDEEMED',redemption_booking_id=NEW.id
+    WHERE id IN (SELECT entitlement_id FROM complimentary_checkout_claims WHERE booking_id=NEW.id AND status='HELD');
+  UPDATE complimentary_checkout_claims SET status='REDEEMED' WHERE booking_id=NEW.id AND status='HELD';
+END;
+CREATE TRIGGER complimentary_checkout_release AFTER UPDATE OF status ON bookings
+WHEN (OLD.status='PENDING' AND NEW.status='FAILED')
+ OR (OLD.status='PAID' AND NEW.status='CANCELLED' AND NEW.cancellation_band IN ('FULL_REFUND','CLASS_CREDIT'))
+BEGIN
+  UPDATE promotion_codes SET active=1 WHERE id IN (
+    SELECT e.promotion_code_id FROM complimentary_admission_entitlements e JOIN complimentary_checkout_claims c ON c.entitlement_id=e.id
+    WHERE c.booking_id=NEW.id AND c.status=CASE WHEN NEW.status='FAILED' THEN 'HELD' ELSE 'REDEEMED' END);
+  DELETE FROM promotion_redemptions WHERE booking_id=NEW.id AND promotion_code_id IN (
+    SELECT e.promotion_code_id FROM complimentary_admission_entitlements e JOIN complimentary_checkout_claims c ON c.entitlement_id=e.id
+    WHERE c.booking_id=NEW.id AND c.status='REDEEMED' AND NEW.status='CANCELLED');
+  UPDATE complimentary_admission_entitlements SET status='ISSUED',redemption_booking_id=NULL WHERE redemption_booking_id=NEW.id
+    AND id IN (SELECT entitlement_id FROM complimentary_checkout_claims WHERE booking_id=NEW.id AND status='REDEEMED' AND NEW.status='CANCELLED');
+  UPDATE complimentary_checkout_claims SET status=CASE WHEN NEW.status='FAILED' THEN 'RELEASED' ELSE 'RESTORED' END
+    WHERE booking_id=NEW.id AND status=CASE WHEN NEW.status='FAILED' THEN 'HELD' ELSE 'REDEEMED' END;
+END;
+CREATE TRIGGER complimentary_checkout_pending_cancel BEFORE UPDATE OF status ON bookings
+WHEN OLD.status='PENDING' AND NEW.status='CANCELLED' AND EXISTS(
+  SELECT 1 FROM complimentary_checkout_claims WHERE booking_id=NEW.id AND status='HELD')
+BEGIN
+  SELECT RAISE(ABORT,'COMPLIMENTARY_PAYMENT_PENDING');
+END;
 
 CREATE TABLE complimentary_admission_audit (
   id TEXT PRIMARY KEY,
