@@ -42,5 +42,31 @@ response=await mod.bookingCalendar(new Request('https://bootscootinlinedancing.c
 // Even accidentally copied normal-class configuration cannot offer a £6/£4 alternative.
 const malformed={...klass,price_pence:600,social_only_enabled:1,social_only_price_pence:400,booking_format:'BEGINNER_IMPROVER'};assert.deepEqual((await mod.classTicketProducts(env,malformed)).map(p=>p.price_pence),[800]);assert.equal((await mod.resolveTicketProduct(env,malformed,{ticket_product_code:'SOCIAL_ONLY'})).status,409);
 assert.equal(db.prepare('PRAGMA foreign_key_check').all().length,0);
+db.exec(readFileSync(new URL('../migrations/0044_waitlists_and_complimentary_campaigns.sql',import.meta.url),'utf8'));
+db.exec(`
+INSERT INTO classes(id,title,venue,location,starts_at,ends_at,price_pence,capacity,status) VALUES('synthetic-free-class','Synthetic 2027 Class','Local venue','Local address','2027-12-30T19:00:00Z','2027-12-30T21:00:00Z',800,10,'open');
+INSERT INTO promotions(id,name,code_prefix,discount_type,discount_value,uses_per_customer,personal_only,active) VALUES('synthetic-complimentary','Synthetic admission','THANKYOU','FIXED',0,1,1,1);
+INSERT INTO complimentary_admission_campaigns(id,promotion_id,name,valid_from,valid_until,email_subject,created_by) VALUES('synthetic-campaign','synthetic-complimentary','Synthetic campaign','2027-01-01','2027-12-31','Synthetic only','test');
+INSERT INTO promotion_codes(id,promotion_id,code,customer_email,issued_reason,active) VALUES('synthetic-code','synthetic-complimentary','THANKYOU-SYNTHETIC','complimentary@example.test','COMPLIMENTARY_CLASS',1);
+INSERT INTO complimentary_admission_entitlements(id,campaign_id,promotion_code_id,recipient_name,recipient_email) VALUES('synthetic-entitlement','synthetic-campaign','synthetic-code','Synthetic Guest','complimentary@example.test');
+`);
+const freeBody={...body,classId:'synthetic-free-class',email:'complimentary@example.test',quantity:1,guests:[],promo_code:'THANKYOU-SYNTHETIC'};
+const providerCount=providerCalls.length;
+const free=await request('/api/class-reservations',freeBody);
+assert.equal(free.status,201,await free.clone().text());
+const freeResult=await free.json();
+assert.equal(freeResult.total_pence,0);
+assert.equal(providerCalls.length,providerCount);
+const freeBooking=db.prepare('SELECT * FROM bookings WHERE reference=?').get(freeResult.reference);
+assert.equal(freeBooking.status,'PAID');
+assert.equal(db.prepare('SELECT count(*) n FROM booking_attendees WHERE booking_id=?').get(freeBooking.id).n,1);
+assert.equal(db.prepare('SELECT count(*) n FROM booking_confirmation_jobs WHERE booking_id=?').get(freeBooking.id).n,1);
+assert.equal(db.prepare("SELECT status FROM complimentary_admission_entitlements WHERE id='synthetic-entitlement'").get().status,'REDEEMED');
+const refunded=await request('/api/booking-cancel',{token:freeResult.secure_token});
+assert.equal(refunded.status,200,await refunded.clone().text());
+assert.equal(db.prepare("SELECT status FROM complimentary_admission_entitlements WHERE id='synthetic-entitlement'").get().status,'ISSUED');
+assert.equal(db.prepare("SELECT active FROM promotion_codes WHERE id='synthetic-code'").get().active,1);
+assert.equal((await request('/api/class-reservations',freeBody)).status,201);
+assert.equal(providerCalls.length,providerCount);
 if(process.env.CHRISTMAS_EVIDENCE){writeFileSync(`${process.env.CHRISTMAS_EVIDENCE}/synthetic-calendar.json`,JSON.stringify([event]));writeFileSync(`${process.env.CHRISTMAS_EVIDENCE}/synthetic-confirmation.html`,copy.html)}
 console.log('PASS Christmas draft seed/duplicates, unchanged flyer, £8-only tickets, synthetic checkout/payment callback, two attendees, one confirmation, full programme/venue/date/price and next-day calendar end. No real provider calls or emails.');
