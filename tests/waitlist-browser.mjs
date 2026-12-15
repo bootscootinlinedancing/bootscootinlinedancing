@@ -1,0 +1,87 @@
+// Explicit local run: PLAYWRIGHT_MODULE=/absolute/path/to/playwright WAITLIST_BROWSER_OUTPUT=/absolute/path node tests/waitlist-browser.mjs
+import assert from 'node:assert/strict';
+import {readFileSync,mkdirSync} from 'node:fs';
+import {createRequire} from 'node:module';
+import {DatabaseSync} from 'node:sqlite';
+import {extname} from 'node:path';
+import {adminEventWaitlist,publicEventWaitlist,publicEventWaitlistOffer} from '../event-waiting-list-api.js';
+const {chromium}=createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE||'playwright');
+const out=process.env.WAITLIST_BROWSER_OUTPUT;
+assert(out?.startsWith('/'),'Set an absolute screenshot output directory');
+mkdirSync(out,{recursive:true});
+const root=new URL('../',import.meta.url),base='http://127.0.0.1:8919';
+const browser=await chromium.launch({channel:'chrome',headless:true});
+try{
+  for(const [view,width] of [['desktop',1440],['mobile',390]]){
+    const db=new DatabaseSync(':memory:');
+    db.exec(readFileSync(new URL('tests/fixtures/schema-only-20261112.sql',root),'utf8'));
+    db.exec(`INSERT INTO special_events(id,slug,title,venue_name,status,publication_enabled,checkout_enabled) VALUES('synthetic-event','johnny-rossato','Synthetic Johnny Weekend','Synthetic Hall','PUBLISHED',1,1);
+    INSERT INTO special_event_ticket_products(id,event_id,code,name,product_type,price_pence,allocation,display_order,release_state) VALUES('synthetic-product','synthetic-event','SATURDAY_EXPERIENCE','Saturday Experience','ADMISSION',2500,2,1,'SOLD_OUT');`);
+    db.exec(readFileSync(new URL('migrations/0044_waitlists_and_complimentary_campaigns.sql',root),'utf8'));
+    db.exec("INSERT INTO special_event_waitlist_settings(product_id,enabled,authorised_inventory) VALUES('synthetic-product',1,1)");
+    const prepare=(sql,args=[])=>({sql,args,bind(...values){return prepare(sql,values)},async first(){return db.prepare(sql).get(...args)||null},async all(){return {results:db.prepare(sql).all(...args)}},async run(){return {meta:db.prepare(sql).run(...args)}}});
+    const env={BOOKINGS_DB:{prepare,async batch(statements){db.exec('BEGIN');try{const result=await Promise.all(statements.map(s=>s.run()));db.exec('COMMIT');return result}catch(error){db.exec('ROLLBACK');throw error}}}};
+    const mail=[];const send=async(to,subject,html,text)=>mail.push({to,subject,html,text});
+    const page=await browser.newPage({viewport:{width,height:900},serviceWorkers:'block'});
+    const errors=[];page.on('pageerror',error=>errors.push(error.message));
+    const snapshot=async name=>{assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),name+' overflow');await page.screenshot({path:`${out}/${view}-${name}.png`,fullPage:true});};
+    await page.route('**/*',async route=>{
+      const raw=route.request(),url=new URL(raw.url());
+      if(url.origin!==base)return route.fulfill({status:204});
+      const request=new Request(url,{method:raw.method(),headers:raw.headers(),body:raw.postData()||undefined});
+      let response;
+      if(url.pathname==='/api/event-waiting-list')response=await publicEventWaitlist(request,env,send);
+      else if(url.pathname==='/api/event-waiting-list-offer')response=await publicEventWaitlistOffer(request,env,{reserve:async()=>Response.json({checkout_url:base+'/synthetic-provider'})});
+      else if(url.pathname==='/api/special-events')return route.fulfill({json:{event:{slug:'johnny-rossato',title:'Synthetic Johnny Weekend',venue_name:'Synthetic Hall',checkout_enabled:1},ticket_products:[{id:'synthetic-product',code:'SATURDAY_EXPERIENCE',name:'Saturday Experience',product_type:'ADMISSION',price_pence:2500,release_state:'SOLD_OUT',availability_status:'SOLD_OUT',waitlist_enabled:1,waitlist_product_id:'synthetic-product'}]}});
+      else if(url.pathname==='/synthetic-mail')return route.fulfill({contentType:'text/html',body:mail[Number(url.searchParams.get('message'))]?.html||''});
+      else if(url.pathname==='/synthetic-provider')return route.fulfill({contentType:'text/html',body:'<h1>Mock checkout — no payment</h1>'});
+      else if(url.pathname.startsWith('/api/'))return route.fulfill({json:{}});
+      if(response)return route.fulfill({status:response.status,headers:Object.fromEntries(response.headers),body:await response.text()});
+      try{const file=url.pathname.slice(1);const mime={'.html':'text/html','.js':'text/javascript','.css':'text/css','.png':'image/png','.webp':'image/webp','.svg':'image/svg+xml','.jpg':'image/jpeg'}[extname(file)];return route.fulfill({contentType:mime,body:readFileSync(new URL(file,root))});}catch{return route.fulfill({status:404});}
+    });
+    await page.goto(base+'/johnny-rossato.html');
+    await page.locator('[data-wait-product]').waitFor();
+    await page.locator('[data-wait-product]').scrollIntoViewIfNeeded();
+    await snapshot('sold-out');
+    await page.locator('[data-wait-product]').click();
+    const form=page.locator('#eventWaitingListForm');
+    await form.locator('[name=name]').fill('Synthetic Dancer');
+    await form.locator('[name=email]').fill('dancer@example.test');
+    await snapshot('registration');
+    await form.locator('button[type=submit]').click();
+    const manage=page.getByRole('link',{name:'Manage request'});
+    await manage.waitFor();
+    await snapshot('registration-confirmed');
+    await manage.click();
+    await page.getByText('Queue position:').waitFor();
+    await snapshot('queue-status');
+    const entry=db.prepare('SELECT id FROM special_event_waitlist_entries').get();
+    const admin=action=>adminEventWaitlist(new Request(base+'/api/admin/event-waiting-list',{method:'POST',body:JSON.stringify({action,entry_id:entry.id,quantity:1,reason:'Synthetic test'})}),env,{email:'owner@example.test'},{sendEmail:send});
+    assert.equal((await admin('OFFER')).status,200);
+    assert.equal((await admin('DISPATCH')).status,200);
+    assert.equal(mail.length,2);
+    await page.goto(base+'/synthetic-mail?message=1');
+    await snapshot('invitation-email');
+    await page.getByRole('link',{name:'BOOK MY TICKETS'}).click();
+    await page.locator('#offerForm').waitFor({state:'visible'});
+    await snapshot('exclusive-offer');
+    const offerForm=page.locator('#offerForm');
+    await offerForm.locator('[name=name]').fill('Synthetic Dancer');
+    await offerForm.locator('[name=email]').fill('dancer@example.test');
+    await offerForm.locator('[data-name]').fill('Synthetic Dancer');
+    await offerForm.locator('[data-age]').fill('30');
+    await offerForm.locator('[name=terms_accepted]').check();
+    const invitationUrl=page.url();
+    await offerForm.locator('button[type=submit]').click();
+    await page.waitForURL(base+'/synthetic-provider');
+    await snapshot('mock-provider');
+    db.exec("UPDATE special_event_waitlist_offers SET expires_at='2001-01-01T00:00:00.000Z'");
+    await page.goto(invitationUrl);
+    await page.getByText('This private offer is invalid, expired or already used.').waitFor();
+    await snapshot('expired-offer');
+    assert.deepEqual(errors,[]);
+    await page.close();
+    db.close();
+  }
+}finally{await browser.close();}
+console.log('PASS desktop and 390px special-event registration, queue status, invitation and expiry; all external requests blocked.');
