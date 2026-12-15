@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {DatabaseSync} from 'node:sqlite';
 import {recoverWaitlistCheckout} from '../payment-reconciliation.js';
+import {applySpecialEventCheckoutState} from '../special-events.js';
 import {publicEventWaitlist,publicEventWaitlistOffer,adminEventWaitlist,expireEventWaitlistOffers} from '../event-waiting-list-api.js';
 
 const db=new DatabaseSync(':memory:');
@@ -33,7 +34,7 @@ assert.equal(db.prepare(`SELECT status FROM special_event_holds WHERE id='wait-o
 assert.equal(db.prepare(`SELECT status FROM special_event_waitlist_entries WHERE id='entry'`).get().status,'EXPIRED');
 
 const prepare=(sql,params=[])=>({sql,params,bind(...values){return prepare(sql,values)},async first(){return db.prepare(sql).get(...params)||null},async all(){return {results:db.prepare(sql).all(...params)}},async run(){return {meta:db.prepare(sql).run(...params)}}});
-const env={BOOKINGS_DB:{prepare,async batch(statements){db.exec('BEGIN');try{const results=statements.map(statement=>({meta:db.prepare(statement.sql).run(...statement.params)}));db.exec('COMMIT');return results;}catch(error){db.exec('ROLLBACK');throw error;}}}};
+const env={BOOKINGS_DB:{prepare,async batch(statements){db.exec('SAVEPOINT fixture_batch');try{const results=statements.map(statement=>({meta:db.prepare(statement.sql).run(...statement.params)}));db.exec('RELEASE fixture_batch');return results;}catch(error){db.exec('ROLLBACK TO fixture_batch; RELEASE fixture_batch');throw error;}}}};
 let confirmations=0;
 const joinRequest=new Request('https://example.test/api/event-waiting-list',{method:'POST',headers:{origin:'https://example.test','content-type':'application/json'},body:JSON.stringify({product_id:'product',name:'Queue Customer',email:'queue@example.test',quantity:1,accepts_fewer:false})});
 const joined=await publicEventWaitlist(joinRequest,env,async()=>{confirmations+=1;});assert.equal(joined.status,201);const joinedBody=await joined.json();assert.equal(confirmations,1);const manageToken=new URL(joinedBody.manage_url).searchParams.get('token');
@@ -74,6 +75,8 @@ db.exec(`
   INSERT INTO special_event_waitlist_offers(id,entry_id,hold_id,offered_quantity,token_hash,approved_by,expires_at,status) VALUES('payer-offer','payer-entry','wait-payer',1,'payer-offer-token','hq@example.test','2099-01-01T00:00:00.000Z','SENT');
   INSERT INTO special_event_bookings(id,reference,event_id,product_id,hold_id,customer_id,customer_name,customer_email,quantity,product_code_snapshot,product_name_snapshot,unit_price_pence_snapshot,amount_pence,secure_token,customer_token,terms_accepted_at) VALUES('payer-booking','BSE-SYNTHETIC','event','product','wait-payer','payer','Synthetic payer','payer@example.test',1,'SATURDAY_EXPERIENCE','Saturday Experience',5000,5000,'payer-secure','payer-customer',CURRENT_TIMESTAMP);
   UPDATE special_event_waitlist_offers SET expires_at='2001-01-01T00:00:00.000Z' WHERE id='payer-offer';
+  INSERT INTO special_event_hold_days(hold_id,day_id,places) VALUES('wait-payer','day',1);
+  INSERT INTO special_event_booking_days(booking_id,day_id,places) VALUES('payer-booking','day',1);
 `);
 await expireEventWaitlistOffers(env);
 assert.equal(db.prepare("SELECT status FROM special_event_waitlist_offers WHERE id='payer-offer'").get().status,'CHECKOUT');
@@ -102,9 +105,21 @@ ageBooking();
 await Promise.all([recoverWaitlistCheckout(env,recover),recoverWaitlistCheckout(env,recover)]);
 assert.equal(row().provider_checkout_id,'provider-1');
 assert.equal(settled,1);
-db.exec("UPDATE special_event_bookings SET status='FAILED' WHERE id='payer-booking'");
+db.exec(readFileSync(new URL('../migrations/0038_confirmation_dispatch_reliability.sql',import.meta.url),'utf8'));
+db.exec(readFileSync(new URL('../migrations/0039_payment_reconciliation.sql',import.meta.url),'utf8'));
+const payer=()=>db.prepare("SELECT * FROM special_event_bookings WHERE id='payer-booking'").get();
+await applySpecialEventCheckoutState(env,payer(),{...captured,status:'PENDING',transactions:[]});
+assert.equal(payer().status,'PENDING');
+db.exec('SAVEPOINT simulated_failure');
+await applySpecialEventCheckoutState(env,payer(),{...captured,status:'FAILED',transactions:[]});
 assert.equal(db.prepare("SELECT status FROM special_event_holds WHERE id='wait-payer'").get().status,'RELEASED');
 assert.equal(db.prepare("SELECT authorised_inventory n FROM special_event_waitlist_settings WHERE product_id='product'").get().n,before+1);
+db.exec('ROLLBACK TO simulated_failure; RELEASE simulated_failure');
+await applySpecialEventCheckoutState(env,payer(),captured);
+assert.equal(payer().status,'PAID');
+assert.equal(db.prepare("SELECT status FROM special_event_holds WHERE id='wait-payer'").get().status,'CONSUMED');
+assert.equal(db.prepare("SELECT status FROM special_event_waitlist_offers WHERE id='payer-offer'").get().status,'BOOKED');
+assert.equal(db.prepare("SELECT count(*) n FROM special_event_confirmation_outbox WHERE booking_id='payer-booking'").get().n,1);
 assert.match(worker,/issued_reason==='COMPLIMENTARY_CLASS'.*Math\.min\(total,Math\.max\(0,Number\(unitPrice\)/s);
 assert.match(worker,/ticketProductCode!==['"]CLASS_SOCIAL['"]/);
 assert.match(worker,/COMPLIMENTARY_CAMPAIGN_ID='complimentary-2026-12-11'/);

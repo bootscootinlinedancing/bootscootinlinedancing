@@ -117,6 +117,18 @@ try{
     await page.getByText('The reservation cannot be released after checkout has started.').waitFor();
     await snapshot('pending-release-blocked');
     assert.equal(db.prepare('SELECT authorised_inventory FROM special_event_waitlist_settings').get().authorised_inventory,0);
+    db.exec("UPDATE special_event_bookings SET status='PAID' WHERE id='guard'; UPDATE special_event_waitlist_offers SET status='BOOKED' WHERE booking_id='guard'");
+    await page.reload();
+    await page.getByRole('heading',{name:'This invitation is no longer available'}).waitFor();
+    assert.equal(await page.getByRole('button',{name:'Release reservation'}).isVisible(),false);
+    await snapshot('paid-release-blocked');
+    const paidRelease=await page.evaluate(async()=>{
+      const token=new URLSearchParams(location.search).get('token');
+      return (await fetch('/api/event-waiting-list-offer',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:'RELEASE',token,email:'third@example.test',quantity:1})})).status;
+    });
+    assert.equal(paidRelease,410);
+    assert.equal(db.prepare("SELECT status FROM special_event_bookings WHERE id='guard'").get().status,'PAID');
+    assert.equal(db.prepare('SELECT authorised_inventory FROM special_event_waitlist_settings').get().authorised_inventory,0);
     assert.deepEqual(errors,[]);
     await page.close();
     db.close();

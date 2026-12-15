@@ -1,5 +1,7 @@
 # Waiting list and complimentary admission development
 
+- Verified in isolated Chrome at desktop and 390px: a paid invitation exposes no release button; a stale release request returns HTTP 410, leaving booking and inventory unchanged. Worker simulation covers unresolved lookup, provider delay, terminal failure with inventory restoration, and eventual capture with one confirmation job.
+
 - Verified GitHub main: `27adca1421025663658f72e5646fbb4f89197a0d`.
 - Recovered the draft by replaying retained Codex patches in a persistent checkout. This is a recovery checkpoint, not a release candidate.
 - Recovered the migration, customer registration and offer pages/scripts, HQ views, protected routes, complimentary preview and checkout hooks, and focused regression tests.
