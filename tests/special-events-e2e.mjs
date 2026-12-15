@@ -26,6 +26,7 @@ db.exec(`PRAGMA foreign_keys=ON;
   CREATE TABLE customer_email_identities(id TEXT PRIMARY KEY,customer_id TEXT NOT NULL REFERENCES customers(id),normalized_email TEXT NOT NULL UNIQUE,status TEXT NOT NULL DEFAULT 'ACTIVE');`);
 db.exec(readFileSync(new URL('../migrations/0032_special_events.sql',import.meta.url),'utf8'));
 db.exec(`CREATE TABLE waiting_list(id TEXT PRIMARY KEY,class_id TEXT,customer_email TEXT,ticket_product_code TEXT,status TEXT);`);
+db.exec(`CREATE TABLE bookings(id TEXT PRIMARY KEY,status TEXT,customer_email TEXT,cancellation_band TEXT);`);
 db.exec(readFileSync(new URL('../migrations/0044_waitlists_and_complimentary_campaigns.sql',import.meta.url),'utf8'));
 db.exec(readFileSync(new URL('../migrations/0033_johnny_programme_times.sql',import.meta.url),'utf8'));
 db.exec(readFileSync(new URL('../migrations/0034_johnny_owner_decisions.sql',import.meta.url),'utf8'));
