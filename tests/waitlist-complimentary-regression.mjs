@@ -134,6 +134,54 @@ INSERT INTO waiting_list(id,class_id,customer_name,customer_email,quantity,creat
 ('regular-next','regular','Next Dancer','next@example.test',1,'2026-01-02');
 INSERT INTO bookings(id,reference,class_id,customer_name,customer_email,quantity,amount_pence,status,paid_at)
 VALUES('cancelled-source','BS-SYNTHETIC-CANCELLED','regular','Cancelled Dancer','cancelled@example.test',1,800,'CANCELLED',CURRENT_TIMESTAMP);
+`);
+import app from '../_worker.js';
+db.exec('SAVEPOINT friday_dispatch');
+const origin='https://bootscootinlinedancing.co.uk';
+const hq={...env,ADMIN_EMAIL:'hq@example.test',EMAIL_FROM:'sender@example.test'};
+const admin=(body,email=hq.ADMIN_EMAIL)=>app.fetch(new Request(origin+'/ranch/api/admin/bookings',{
+  method:body?'PATCH':'GET',headers:{origin,'Cf-Access-Authenticated-User-Email':email,'Content-Type':'application/json'},body:JSON.stringify(body)
+}),hq,{});
+const approveFriday={id:'regular-first',action:'APPROVE_REGULAR_WAITING',quantity:1,cancellation_reference:'BS-SYNTHETIC-CANCELLED',reason:'Fixture'};
+const originalFetch=globalThis.fetch;
+const attempts=[];
+try{
+  globalThis.fetch=async(url,{headers,body})=>{
+    assert.equal(url,'https://api.resend.com/emails');
+    attempts.push({key:headers['Idempotency-Key'],body});
+    if(attempts.length===1)throw Error('Simulated timeout');
+    return Response.json(attempts.length===2?{}:{id:'fixture-receipt'});
+  };
+  assert.equal((await admin(approveFriday,'')).status,401);
+  assert.equal((await admin(approveFriday)).status,503);
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM regular_class_waitlist_offers').get().n,0);
+  hq.RESEND_API_KEY='synthetic';
+  const failed=await admin(approveFriday);
+  assert.equal(failed.status,502);
+  const retry={action:'RETRY_REGULAR_WAITING',id:(await failed.json()).offer_id};
+  const offer=()=>db.prepare('SELECT * FROM regular_class_waitlist_offers WHERE id=?').get(retry.id);
+  const before=offer();
+  assert.equal(before.status,'APPROVED');
+  assert.equal((await (await admin()).json()).waiting.find(w=>w.id==='regular-first').retry_offer_id,retry.id);
+  assert.equal((await admin(retry,'other@example.test')).status,403);
+  assert.equal((await admin(retry)).status,502);
+  assert.deepEqual(offer(),before);
+  assert.equal((await admin(retry)).status,201);
+  assert.deepEqual({...offer()},{...before,status:'SENT'});
+  assert.equal((await admin(retry)).status,409);
+  assert.equal(attempts.length,3);
+  assert(attempts[0].key);
+  assert.deepEqual(attempts[1],attempts[0]);
+  assert.deepEqual(attempts[2],attempts[0]);
+  const link=new URL(JSON.parse(attempts[0].body).text.split(' ').at(-1));
+  const view=await app.fetch(new Request(origin+'/api/regular-class-invitation?token='+link.searchParams.get('class_waitlist')),hq,{});
+  assert.equal(view.status,200);
+  assert.equal((await view.json()).offer.expires_at,before.expires_at);
+}finally{
+  globalThis.fetch=originalFetch;
+  db.exec('ROLLBACK TO friday_dispatch; RELEASE friday_dispatch');
+}
+db.exec(`
 INSERT INTO booking_holds(id,class_id,quantity,expires_at) VALUES('regular-wait-hold','regular',1,'2099-05-07T18:00:00Z');
 `);
 const offerRegular=db.prepare("INSERT INTO regular_class_waitlist_offers(id,waiting_id,cancellation_booking_id,hold_id,quantity,token_hash,expires_at,actor,reason) VALUES(?,?,'cancelled-source','regular-wait-hold',1,?,'2099-05-07T18:00:00Z','test','synthetic cancellation')");
@@ -145,4 +193,66 @@ assert.equal(db.prepare("SELECT julianday(expires_at)<=julianday('now') expired 
 assert.equal(db.prepare("INSERT INTO booking_holds(id,class_id,quantity,expires_at) VALUES('public-attempt','regular',1,'2099-05-07T18:00:00Z')").run().changes,0);
 assert.equal(db.prepare("SELECT status FROM waiting_list WHERE id='regular-first'").get().status,'CANCELLED');
 
+//CAMPAIGN
+db.exec('SAVEPOINT campaign_test');
+const sourceClass='class-social-2026-12-11-low-places';
+db.exec(`
+INSERT INTO classes(id,title,venue,location,starts_at,capacity,price_pence,status) VALUES
+('${sourceClass}','December','Local','Local','2026-12-11T19:30:00Z',75,800,'open'),
+('new-friday','Friday Test','Local','Local','2027-05-07T18:30:00Z',75,800,'open');
+INSERT INTO bookings(id,reference,class_id,customer_name,customer_email,quantity,amount_pence,status,paid_at)
+VALUES('group1','SYNTHETIC-GROUP','${sourceClass}','Alex Test','alex@example.test',3,2400,'PAID',CURRENT_TIMESTAMP);
+INSERT INTO booking_attendees(id,booking_id,class_id,role,place_number,snapshot_name,snapshot_email) VALUES
+('lead','group1','${sourceClass}','LEAD',1,'Alex Test','alex@example.test'),
+('guest1','group1','${sourceClass}','GUEST',2,'Sam Test',NULL),
+('guest2','group1','${sourceClass}','GUEST',3,'Chris Test','chris@example.test');
+`);
+const call=async(path,body)=>app.fetch(new Request(origin+'/api/'+path,{
+  method:body?'POST':'GET',headers:{origin,'Cf-Access-Authenticated-User-Email':hq.ADMIN_EMAIL,'Content-Type':'application/json'},body:JSON.stringify(body)
+}),{...hq,RESEND_API_KEY:''},{waitUntil(){}});
+const campaignPath='admin/complimentary-admission-campaign';
+const campaign=await (await call(campaignPath,{action:'PREPARE',confirmation:'PREPARE 11 DECEMBER COMPLIMENTARY CAMPAIGN — DO NOT SEND'})).json();
+assert.equal(campaign.send_enabled,false,JSON.stringify(campaign.error));
+const buyer=campaign.recipients.find(x=>x.email==='alex@example.test');
+const guest=campaign.recipients.find(x=>x.email==='chris@example.test');
+assert.equal(campaign.recipients.length,2);
+assert.equal(buyer.codes.length,2);
+assert.equal(guest.codes.length,1);
+assert.equal(new Set([...buyer.codes,...guest.codes]).size,3);
+assert(buyer.codes.every(code=>buyer.preview_html.includes(code)&&!guest.preview_html.includes(code)));
+assert(!buyer.preview_html.includes(guest.codes[0]));
+assert(buyer.preview_html.includes('Sam Test'));
+const reservation={name:'Alex Test',email:buyer.email,classId:'new-friday',quantity:1,terms_accepted:true,promo_code:buyer.codes[0],ticket_product_code:'CLASS_SOCIAL'};
+const RealDate=Date;
+globalThis.Date=class extends RealDate{
+  static now(){return RealDate.parse('2027-01-08T12:00:00Z');}
+  constructor(...args){super(...(args.length?args:[Date.now()]));}
+};
+try{
+  const purchase=async()=>call('class-reservations',reservation);
+  const result=await (await purchase()).json();
+  assert.equal(result.total_pence,0,result.error);
+  assert.equal(result.status,'PAID');
+  assert.equal((await purchase()).ok,false);
+  const cancelled=await call('booking-cancel',{token:result.secure_token});
+  assert(cancelled.ok,await cancelled.text());
+  Object.assign(reservation,{quantity:2,promo_codes:buyer.codes});
+  const groupResult=await (await purchase()).json();
+  assert.equal(groupResult.total_pence,0,groupResult.error);
+  const status=await (await call('booking-status?token='+groupResult.secure_token)).json();
+  assert.match(status.cancellation_guidance,/complimentary/);
+  assert.equal(status.ticket_product_code,'CLASS_SOCIAL');
+  const groupCancel=await (await call('booking-cancel',{token:groupResult.secure_token})).json();
+  assert.equal(groupCancel.refund_status,'COMPLIMENTARY_RESTORED');
+  assert.equal(db.prepare("SELECT count(*) n FROM complimentary_checkout_claims WHERE status='RESTORED'").get().n,2);
+  delete reservation.promo_codes;
+  reservation.quantity=1;
+  const again=await (await purchase()).json();
+  assert.equal(again.total_pence,0,again.error);
+  const report=await (await admin()).json();
+  const entry=report.bookings.find(b=>b.reference===again.reference);
+  assert.deepEqual([entry.original_amount_pence,entry.discount_pence,entry.amount_pence],[800,800,0]);
+  assert.equal(report.stats.paid,2400);
+  assert.equal(report.stats.refunds_due,0);
+}finally{globalThis.Date=RealDate;db.exec('ROLLBACK TO campaign_test; RELEASE campaign_test');}
 console.log('PASS duplicate queue protection, transactional confirmation, cancellation-only inventory, FIFO offer approval/dispatch, private email verification, expiry release, complimentary one-ticket scope and campaign no-send guard.');

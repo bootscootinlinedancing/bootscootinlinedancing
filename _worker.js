@@ -4118,6 +4118,14 @@ async function sumUpWebhook(request, env) {
   return new Response(null, { status: 204 });
 }
 
+async function fullyComplimentary(env,booking){
+  if(booking.amount_pence!==0||!booking.discount_pence)return false;
+  return Boolean(await env.BOOKINGS_DB.prepare(`SELECT 1 FROM complimentary_admission_entitlements
+    WHERE redemption_booking_id=? AND status='REDEEMED' LIMIT 1`).bind(booking.id).first());
+}
+function complimentaryCancellationMessage(restored){
+  return restored?'Your booking is cancelled. Your complimentary code or codes are available to use again.':'Your booking is cancelled. Complimentary codes cannot be restored within 24 hours of the class.';
+}
 async function bookingStatus(request,env,url){
   if(!env.BOOKINGS_DB)return json({error:'Booking database is not connected.'},503);
   // Payment hot paths use the versioned installed schema; runtime bootstrap
@@ -4134,7 +4142,9 @@ async function bookingStatus(request,env,url){
   if(!booking)return json({error:'Booking not found.'},404);
   booking=await syncSumUpBooking(env,booking);
   const hours=(new Date(booking.starts_at)-new Date())/3600000;
-  const guidance=hours>=48?'A cancellation now qualifies for a full refund or class credit.':hours>=24?'A cancellation now qualifies for one transfer or class credit.':'This is within 24 hours. A refund or credit is normally available only if the place is resold or exceptional circumstances are agreed.';
+  const guidance=await fullyComplimentary(env,booking)
+    ?'Cancel at least 24 hours before the class to reuse your complimentary code or codes. No cash refund is due.'
+    :hours>=48?'A cancellation now qualifies for a full refund or class credit.':hours>=24?'A cancellation now qualifies for one transfer or class credit.':'This is within 24 hours. A refund or credit is normally available only if the place is resold or exceptional circumstances are agreed.';
   return json({
     reference:booking.reference,status:booking.status,class_title:booking.class_title,starts_at:booking.starts_at,
     event_type:isChristmasHoedown(booking)?'CHRISTMAS_HOEDOWN':null,
@@ -4142,7 +4152,8 @@ async function bookingStatus(request,env,url){
     ticket_product_code:booking.ticket_product_code,ticket_product_label:booking.ticket_product_label,ticket_unit_price_pence:booking.ticket_unit_price_pence,
     ticket_starts_at:booking.ticket_starts_at,ticket_ends_at:booking.ticket_ends_at,ticket_entry_at:booking.ticket_entry_at,
     payment_enabled:sumUpConfigured(env),can_cancel:['PENDING','PAID'].includes(booking.status),
-    cancellation_guidance:guidance,refund_outcome:booking.refund_status||''
+    cancellation_guidance:guidance,refund_outcome:['COMPLIMENTARY_RESTORED','COMPLIMENTARY_USED'].includes(booking.refund_status)
+      ?complimentaryCancellationMessage(booking.refund_status==='COMPLIMENTARY_RESTORED'):booking.refund_status||''
   });
 }
 
@@ -4275,7 +4286,9 @@ async function cancelBooking(request,env){
     return json({ok:true,band,refund_status:refundStatus,credit_returned:returnCredit,message:returnCredit?'Your booking is cancelled and one class credit has been returned to the original pass. Its expiry date has not changed.':'Your late cancellation is recorded. The class credit has not been returned.'});
   }
   const band=hours>=48?'FULL_REFUND':hours>=24?'CLASS_CREDIT':'LATE_CANCELLATION';
-  const refundStatus=booking.status==='PAID'?(band==='FULL_REFUND'?'REFUND_DUE':band==='CLASS_CREDIT'?'CREDIT_DUE':'REVIEW_IF_RESOLD'):'NO_PAYMENT_TAKEN';
+  const complimentary=await fullyComplimentary(env,booking);
+  const refundStatus=complimentary?(hours>=24?'COMPLIMENTARY_RESTORED':'COMPLIMENTARY_USED')
+    :booking.status==='PAID'?(band==='FULL_REFUND'?'REFUND_DUE':band==='CLASS_CREDIT'?'CREDIT_DUE':'REVIEW_IF_RESOLD'):'NO_PAYMENT_TAKEN';
 
   await env.BOOKINGS_DB.batch([
     env.BOOKINGS_DB.prepare(`UPDATE bookings SET status='CANCELLED',cancellation_requested_at=CURRENT_TIMESTAMP,cancellation_band=?,refund_status=? WHERE id=?`).bind(band,refundStatus,booking.id),
@@ -4293,7 +4306,7 @@ async function cancelBooking(request,env){
   }
   await reconcileClassSold(env,booking.class_id);
 
-  const message=band==='FULL_REFUND'
+  const message=complimentary?complimentaryCancellationMessage(hours>=24):band==='FULL_REFUND'
     ?'Your cancellation is recorded. A full refund or class credit is due.'
     :band==='CLASS_CREDIT'
       ?'Your cancellation is recorded. You are eligible for one class transfer or class credit.'
@@ -7444,6 +7457,13 @@ async function promoteSundayWaiting(request,env,actor,body){
   }
 }
 
+// Recreate the same private link without storing the bearer token in D1.
+async function regularInvitationToken(env,id,email){
+  const secret=emailTokenSecret(env)||String(env.RESEND_API_KEY||env.EMAIL_API_KEY||'').trim();
+  if(!secret)return '';
+  return mailingToken({MAILING_LIST_SIGNING_SECRET:secret},'regular-invitation:'+id+':'+email);
+}
+
 async function approveRegularClassWaitlist(request,env,actor,body){
   const waitingId=clean(body.id,120),reference=clean(body.cancellation_reference,120),reason=clean(body.reason,500);
   const quantity=Number(body.quantity);
@@ -7451,18 +7471,38 @@ async function approveRegularClassWaitlist(request,env,actor,body){
   await expireRegularClassWaitlist(env);
   const row=await env.BOOKINGS_DB.prepare(`SELECT w.*, b.id cancellation_id,c.starts_at class_starts_at,c.title FROM waiting_list w JOIN classes c ON c.id=w.class_id JOIN bookings b ON b.class_id=c.id AND b.reference=? WHERE w.id=?`).bind(reference,waitingId).first();
   if(!row||isChristmasHoedown({id:row.class_id}))return json({error:'No matching regular class cancellation was found.'},409);
-  const offerId=crypto.randomUUID(),holdId='regular-wait-'+offerId,raw=crypto.randomUUID()+crypto.randomUUID();
+  const offerId=crypto.randomUUID(),holdId='regular-wait-'+offerId,raw=await regularInvitationToken(env,offerId,row.customer_email);
+  if(!raw||!emailSender(env,'bookings')||!String(env.RESEND_API_KEY||env.EMAIL_API_KEY||'').trim())return json({error:'Configure booking email before reserving a place.'},503);
   const expiresAt=new Date(Math.min(Date.now()+86400000,Date.parse(row.class_starts_at))).toISOString();
   try{
     await env.BOOKINGS_DB.batch([
       env.BOOKINGS_DB.prepare(`INSERT INTO booking_holds(id,class_id,quantity,expires_at,ticket_product_code) VALUES(?,?,?,?,?)`).bind(holdId,row.class_id,quantity,expiresAt,row.ticket_product_code||'CLASS_SOCIAL'),
-      env.BOOKINGS_DB.prepare(`INSERT INTO regular_class_waitlist_offers(id,waiting_id,cancellation_booking_id,hold_id,quantity,token_hash,expires_at,actor,reason,status) VALUES(?,?,?,?,?,?,?,?,?,'SENT')`).bind(offerId,waitingId,row.cancellation_id,holdId,quantity,await memberSha256Hex(raw),expiresAt,actor,reason)
+      env.BOOKINGS_DB.prepare(`INSERT INTO regular_class_waitlist_offers(id,waiting_id,cancellation_booking_id,hold_id,quantity,token_hash,expires_at,actor,reason,status) VALUES(?,?,?,?,?,?,?,?,?,'APPROVED')`).bind(offerId,waitingId,row.cancellation_id,holdId,quantity,await memberSha256Hex(raw),expiresAt,actor,reason)
     ]);
   }catch(error){if(/REGULAR_WAITLIST|UNIQUE/.test(String(error?.message)))return json({error:'The cancellation, queue position, or class capacity cannot support this offer.'},409);throw error;}
+  return dispatchRegularInvitation(request,env,offerId);
+}
+
+async function dispatchRegularInvitation(request,env,offerId){
+  const row=await env.BOOKINGS_DB.prepare(`SELECT o.*,w.customer_name,w.customer_email,c.title
+    FROM regular_class_waitlist_offers o JOIN waiting_list w ON w.id=o.waiting_id
+    JOIN classes c ON c.id=w.class_id JOIN booking_holds h ON h.id=o.hold_id
+    WHERE o.id=? AND o.status='APPROVED' AND w.status='OFFERED' AND c.status='open'
+      AND h.class_id=w.class_id AND h.quantity=o.quantity AND h.expires_at=o.expires_at
+      AND julianday(o.expires_at)>julianday('now') AND julianday(c.starts_at)>julianday('now')`).bind(offerId).first();
+  if(!row)return json({error:'This invitation is no longer available to send.'},409);
+  const raw=await regularInvitationToken(env,offerId,row.customer_email);
+  if(!raw||await memberSha256Hex(raw)!==row.token_hash)return json({error:'The invitation details changed. Review the existing hold in HQ.'},409);
+  const {quantity,expires_at:expiresAt}=row;
   const link=new URL('/bookings.html',request.url);link.searchParams.set('class_waitlist',raw);
   const deadline=new Intl.DateTimeFormat('en-GB',{dateStyle:'full',timeStyle:'short',timeZone:'Europe/London'}).format(new Date(expiresAt));
-  try{await sendTransactionalEmail(env,row.customer_email,`Your private ${row.title} invitation`,brandedEmailHtml({heading:'Your class place is reserved',greeting:`Hi ${row.customer_name},`,paragraphs:[`${quantity} place(s) reserved until ${deadline} (UK time).`],buttons:[{label:'Book my reserved place',href:link.href}]}),`Book your reserved class places by ${deadline} (UK time): ${link.href}`,'bookings',{idempotencyKey:'regular-waitlist-'+offerId});}
+  try{const sent=await sendTransactionalEmail(env,row.customer_email,`Your private ${row.title} invitation`,brandedEmailHtml({heading:'Your class place is reserved',greeting:`Hi ${row.customer_name},`,paragraphs:[`${quantity} place(s) reserved until ${deadline} (UK time).`],buttons:[{label:'Book my reserved place',href:link.href}]}),`Book your reserved class places by ${deadline} (UK time): ${link.href}`,'bookings',{idempotencyKey:'regular-waitlist-'+offerId});
+    if(!sent?.id)throw new Error('Missing delivery receipt');
+  }
   catch{return json({error:'The place is still held, but email delivery could not be confirmed. Review in HQ.',offer_id:offerId},502);}
+  const result=await env.BOOKINGS_DB.prepare(`UPDATE regular_class_waitlist_offers SET status='SENT'
+    WHERE id=? AND status='APPROVED' AND julianday(expires_at)>julianday('now')`).bind(offerId).run();
+  if(!result.meta.changes)return json({error:'Invitation status changed during dispatch. Refresh HQ.'},409);
   return json({ok:true,offer_id:offerId,expires_at:expiresAt},201);
 }
 async function expireRegularClassWaitlist(env){
@@ -7506,8 +7546,9 @@ async function adminBookings(request, env, ctx) {
       SELECT w.*,c.title class_title,c.starts_at,c.venue,c.special_booking_format,
         d.selection_code sunday_selection_code,d.adult_count sunday_adult_count,d.child_10_17_count sunday_child_10_17_count,
         d.child_5_9_count sunday_child_5_9_count,d.under_5_count sunday_under_5_count,d.calculated_amount_pence sunday_calculated_amount_pence,
-        o.booking_id promoted_booking_id,o.checkout_url promoted_checkout_url,o.status promotion_status
+        o.booking_id promoted_booking_id,o.checkout_url promoted_checkout_url,o.status promotion_status,r.id retry_offer_id
       FROM waiting_list w JOIN classes c ON c.id=w.class_id
+      LEFT JOIN regular_class_waitlist_offers r ON r.waiting_id=w.id AND r.status='APPROVED' AND julianday(r.expires_at)>julianday('now')
       LEFT JOIN sunday_session_waiting_details d ON d.waiting_id=w.id
       LEFT JOIN sunday_session_waiting_offers o ON o.waiting_id=w.id AND o.status='ACTIVE'
       ORDER BY c.starts_at,w.created_at
@@ -7534,6 +7575,7 @@ async function adminBookings(request, env, ctx) {
   const id=clean(body.id,120),action=clean(body.action,40);
 
   if(action==='PROMOTE_SUNDAY_WAITING')return promoteSundayWaiting(request,env,check.state.email,body);
+  if(action==='RETRY_REGULAR_WAITING')return dispatchRegularInvitation(request,env,id);
   if(action==='APPROVE_REGULAR_WAITING'){
     if(!sameOriginWrite(request))return json({error:'Invalid origin.'},403);
     return approveRegularClassWaitlist(request,env,check.state.email,body);
