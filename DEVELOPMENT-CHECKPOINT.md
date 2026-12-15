@@ -1,5 +1,7 @@
 # Waiting list and complimentary admission development
 
+- Friday application wired: HQ action approves and sends a branded invitation; customer token flow supports decline or reserved SumUp checkout; pending reservations stay held; reconciliation checks missing IDs and runs expiry; DB guards public holds against protected queue inventory. Synthetic Worker test verifies checkout, duplicate-link rejection and paid confirmation. Still verify HQ email-action retries, group email routing and desktop/mobile customer/HQ browser paths before release.
+
 - Regular Friday invitation schema `0045` now enforces a same-class, same-ticket paid cancellation, FIFO, cancellation quantity and shared capacity inside the DB transaction. Synthetic test verifies skip rejection and decline release. Not wired yet: HQ approval/dispatch actions, private token checkout, expiry processing and recovery. Do not deploy schema or expose routes before those are verified.
 
 - Freeze verification: synthetic Worker tests passed concurrent group checkout (one winner), cancellation and separate £0 rebooking on two dates, and concurrent reference recovery followed by delayed capture and duplicate callbacks with one confirmation job. Fixed purchaser greetings for fallback recipients. Regular-class invitations (current promotion handles Sunday Sessions only), authenticated HQ/finance, and customer ticket/QR browser verification remain open.

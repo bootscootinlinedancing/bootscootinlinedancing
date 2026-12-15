@@ -1370,9 +1370,18 @@ Follow @boot.scootin.linedancing on Instagram and Boot Scootin’ Line Dancing o
 
     if(waiting){
       waiting.innerHTML=(data.waiting||[]).length
-        ?data.waiting.map(w=>`<article class="hq-waiting-row"><strong>${esc(w.customer_name)}</strong><span>${esc(w.class_title)} · ${fmt(w.starts_at)} · ${esc(ticketLabel(w))}${w.sunday_selection_code?`<small>${Number(w.sunday_adult_count||0)} adult · ${Number(w.sunday_child_10_17_count||0)} age 10–17 · ${Number(w.sunday_child_5_9_count||0)} age 5–9 · ${Number(w.sunday_under_5_count||0)} under 5 · ${money(w.sunday_calculated_amount_pence||0)}</small>`:''}</span><div><b>${esc(w.status)}</b>${w.special_booking_format==='SUNDAY_SESSIONS'&&w.status==='WAITING'?`<button type="button" class="button compact" data-promote-sunday-waiting="${esc(w.id)}">Promote to payment</button>`:''}${w.status==='OFFERED'&&w.promoted_checkout_url?`<a class="button secondary compact" href="${esc(w.promoted_checkout_url)}" target="_blank" rel="noopener">Open payment offer</a>`:''}</div></article>`).join('')
+        ?data.waiting.map(w=>`<article class="hq-waiting-row"><strong>${esc(w.customer_name)}</strong><span>${esc(w.class_title)} · ${fmt(w.starts_at)} · ${esc(ticketLabel(w))}${w.sunday_selection_code?`<small>${Number(w.sunday_adult_count||0)} adult · ${Number(w.sunday_child_10_17_count||0)} age 10–17 · ${Number(w.sunday_child_5_9_count||0)} age 5–9 · ${Number(w.sunday_under_5_count||0)} under 5 · ${money(w.sunday_calculated_amount_pence||0)}</small>`:''}</span><div><b>${esc(w.status)}</b>${w.special_booking_format==='SUNDAY_SESSIONS'&&w.status==='WAITING'?`<button type="button" class="button compact" data-promote-sunday-waiting="${esc(w.id)}">Promote to payment</button>`:''}${w.special_booking_format!=='SUNDAY_SESSIONS'&&w.status==='WAITING'?`<button type="button" class="button compact" data-approve-regular-waiting="${esc(w.id)}" data-quantity="${Number(w.quantity)}">Approve and send invitation</button>`:''}${w.status==='OFFERED'&&w.promoted_checkout_url?`<a class="button secondary compact" href="${esc(w.promoted_checkout_url)}" target="_blank" rel="noopener">Open payment offer</a>`:''}</div></article>`).join('')
         :emptyPanel('No waiting-list entries.');
       waiting.querySelectorAll('[data-promote-sunday-waiting]').forEach(button=>button.addEventListener('click',()=>promoteSundayWaiting(button.dataset.promoteSundayWaiting)));
+      waiting.querySelectorAll('[data-approve-regular-waiting]').forEach(button=>button.addEventListener('click',async()=>{
+        const reference=prompt('Reference of the paid, cancelled booking:');if(!reference?.trim())return;
+        const quantity=Number(prompt('Number of reserved places:',button.dataset.quantity));
+        if(!Number.isInteger(quantity)||quantity<1)return;
+        const reason=prompt('Audit reason for the invitation:');if(!reason?.trim()||!confirm('Reserve these places and send the private invitation?'))return;
+        button.disabled=true;
+        try{await bookingAdminAction({id:button.dataset.approveRegularWaiting,action:'APPROVE_REGULAR_WAITING',cancellation_reference:reference.trim(),quantity,reason:reason.trim()});toast('Invitation sent.','success');await loadBookings();}
+        catch(error){toast(error.message,'error');button.disabled=false;}
+      }));
     }
   }
 

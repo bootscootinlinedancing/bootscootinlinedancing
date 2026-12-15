@@ -3193,7 +3193,7 @@ async function sendRegularWaitlistConfirmation(env,{id,name,email,classRow,quant
   await sendTransactionalEmail(env,email,`You’re on the waiting list — ${classRow.title}`,html,text,'bookings',{idempotencyKey:`regular-waitlist-${id}`});
 }
 
-async function createClassReservation(request, env) {
+async function createClassReservation(request, env, regularOffer=null) {
   if (!env.BOOKINGS_DB) return json({ error: 'Booking database is not connected.' }, 503);
   await ensureBookingSchema(env);
 
@@ -3275,7 +3275,7 @@ async function createClassReservation(request, env) {
   const customerToken = crypto.randomUUID() + crypto.randomUUID().replaceAll('-', '');
   const reference = `BS-${new Date().toISOString().slice(2,10).replaceAll('-','')}-${crypto.randomUUID().slice(0,6).toUpperCase()}`;
 
-  if (requestedWaitlist || spaces < quantity) {
+  if (!regularOffer&&(requestedWaitlist || spaces < quantity)) {
     const existingWait=await env.BOOKINGS_DB.prepare(`SELECT id FROM waiting_list WHERE class_id=? AND lower(customer_email)=lower(?) AND COALESCE(ticket_product_code,'')=COALESCE(?, '') AND status IN ('WAITING','OFFERED') LIMIT 1`).bind(classId,email,ticketType).first();if(existingWait)return json({error:'You already have an active waiting-list request for this class and ticket.'},409);
     const waitInsert=env.BOOKINGS_DB.prepare(
       `INSERT INTO waiting_list(id,class_id,customer_name,customer_email,quantity,status,secure_token,ticket_type,ticket_price_pence,ticket_entry_time,ticket_product_code,ticket_product_label,ticket_starts_at,ticket_ends_at,ticket_entry_at,accepts_fewer)
@@ -3324,10 +3324,10 @@ async function createClassReservation(request, env) {
   const amount = Math.max(0,originalAmount-discountPence);
   const paymentReady = sumUpConfigured(env);
   if(promotion?.discounts&&amount>0&&!paymentReady)return json({error:'Online payment is unavailable. No codes were reserved.'},503);
-  const holdId = crypto.randomUUID();
+  const holdId = regularOffer?.hold_id||crypto.randomUUID();
   const holdExpiry = new Date(Date.now() + 15 * 60 * 1000).toISOString();
 
-  const holdResult=anniversaryRelease
+  const holdResult=regularOffer?{meta:{changes:1}}:anniversaryRelease
     ?await env.BOOKINGS_DB.prepare(`
       INSERT INTO booking_holds(id,class_id,quantity,expires_at,anniversary_release_id)
       SELECT ?,c.id,?,?,r.id FROM classes c JOIN anniversary_events e ON e.class_id=c.id JOIN anniversary_ticket_releases r ON r.event_id=e.id
@@ -3387,6 +3387,7 @@ async function createClassReservation(request, env) {
       ticketType,product.label,unitPrice,product.starts_at||null,product.ends_at||null,product.entry_at||null
     ).run();
   } catch (error) {
+    if(regularOffer)return json({error:'That reservation is no longer available.'},409);
     if(anniversaryRelease){
       console.error('ANNIVERSARY_BOOKING_ERROR',{context:'class-reservation',stage:'booking-insert',
         code:clean(error?.code||error?.name||'ERROR',80),message:clean(error?.message||'Unexpected error',240),
@@ -3431,6 +3432,7 @@ async function createClassReservation(request, env) {
     if(sundayDetails)setupStatements.push(sundaySessionDetailInsert(env,id,classId,sundayDetails));
     if(setupStatements.length)await env.BOOKINGS_DB.batch(setupStatements);
   }catch(error){
+    if(regularOffer){await env.BOOKINGS_DB.batch([env.BOOKINGS_DB.prepare(`UPDATE bookings SET status='FAILED' WHERE id=? AND status='PENDING'`).bind(id),env.BOOKINGS_DB.prepare(`UPDATE booking_holds SET expires_at=CURRENT_TIMESTAMP WHERE id=?`).bind(holdId)]);return json({error:'Unable to set up your tickets.'},500);}
     await env.BOOKINGS_DB.batch([
       env.BOOKINGS_DB.prepare(`DELETE FROM bookings WHERE id=?`).bind(id),
       env.BOOKINGS_DB.prepare(`UPDATE booking_holds SET expires_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?`).bind(holdId)
@@ -3510,7 +3512,7 @@ async function createClassReservation(request, env) {
         }, 201);
       }
 
-      if(promotion?.discounts)return json({error:'Checkout could not be verified. Your admissions are reserved while we check; contact Boot Scootin’ with this reference.',reference},502);
+      if(promotion?.discounts||regularOffer)return json({error:'Checkout could not be verified. Your admissions are reserved while we check; contact Boot Scootin’ with this reference.',reference},502);
       const providerMessage = clean(checkout?.message || checkout?.error_message || checkout?.error || '', 180);
       await env.BOOKINGS_DB.batch([
         env.BOOKINGS_DB.prepare(`UPDATE booking_holds SET expires_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?`).bind(holdId),
@@ -3525,7 +3527,7 @@ async function createClassReservation(request, env) {
         reference
       }, 502);
     } catch (error) {
-      if(promotion?.discounts)return json({error:'Checkout could not be verified. Your admissions are reserved while we check; contact Boot Scootin’ with this reference.',reference},502);
+      if(promotion?.discounts||regularOffer)return json({error:'Checkout could not be verified. Your admissions are reserved while we check; contact Boot Scootin’ with this reference.',reference},502);
       await env.BOOKINGS_DB.batch([
         env.BOOKINGS_DB.prepare(`UPDATE booking_holds SET expires_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?`).bind(holdId),
         sundayDetails?env.BOOKINGS_DB.prepare(`UPDATE bookings SET status='FAILED',admin_notes='Payment provider unavailable; no payment was taken.' WHERE id=? AND status='PENDING'`).bind(id):env.BOOKINGS_DB.prepare(`DELETE FROM bookings WHERE id=?`).bind(id)
@@ -4224,7 +4226,7 @@ async function cancelBooking(request,env){
     return json({ok:true,idempotent:true,band:booking.cancellation_band||'',admission_restored:Boolean(restored?.restoration_ledger_id),message:restored?.restoration_ledger_id?'This booking was already cancelled and the admission was restored once.':'This booking was already cancelled. No additional admission was restored.'});
   }
   if(!['PENDING','PAID'].includes(booking.status))return json({error:'This booking can no longer be cancelled online.'},409);
-  if(booking.status==='PENDING'&&await env.BOOKINGS_DB.prepare(`SELECT 1 FROM complimentary_checkout_claims WHERE booking_id=? AND status='HELD' LIMIT 1`).bind(booking.id).first())return json({error:'This payment is still being checked. Please contact Boot Scootin’ before cancelling.'},409);
+  if(booking.status==='PENDING'&&(String(booking.hold_id||'').startsWith('regular-wait-')||await env.BOOKINGS_DB.prepare(`SELECT 1 FROM complimentary_checkout_claims WHERE booking_id=? AND status='HELD' LIMIT 1`).bind(booking.id).first()))return json({error:'This payment is still being checked. Please contact Boot Scootin’ before cancelling.'},409);
 
   const hours=(new Date(booking.starts_at)-new Date())/3600000;
   if(booking.payment_provider==='ADMISSION_REWARD'){
@@ -6740,6 +6742,7 @@ async function runPaymentReconciliation(request,env){
       const response=await sumUpFetch(env,`/v0.1/checkouts?checkout_reference=${encodeURIComponent(reference)}`);
       return response.ok?response.json():null;
     }}).catch(()=>console.warn('COMPLIMENTARY_CHECKOUT_REFERENCE_REVIEW'));
+    await expireRegularClassWaitlist(env).catch(()=>console.warn('REGULAR_WAITLIST_EXPIRY_REVIEW'));
     return json({ok:true,...result});
   }catch{return json({error:'Payment reconciliation unavailable; inspect HQ. No provider error is treated as failed payment.'},503);}
 }
@@ -7441,6 +7444,49 @@ async function promoteSundayWaiting(request,env,actor,body){
   }
 }
 
+async function approveRegularClassWaitlist(request,env,actor,body){
+  const waitingId=clean(body.id,120),reference=clean(body.cancellation_reference,120),reason=clean(body.reason,500);
+  const quantity=Number(body.quantity);
+  if(!waitingId||!reference||!reason||!Number.isInteger(quantity)||quantity<1||quantity>4)return json({error:'Provide a cancelled booking reference, quantity and reason.'},400);
+  await expireRegularClassWaitlist(env);
+  const row=await env.BOOKINGS_DB.prepare(`SELECT w.*, b.id cancellation_id,c.starts_at class_starts_at,c.title FROM waiting_list w JOIN classes c ON c.id=w.class_id JOIN bookings b ON b.class_id=c.id AND b.reference=? WHERE w.id=?`).bind(reference,waitingId).first();
+  if(!row||isChristmasHoedown({id:row.class_id}))return json({error:'No matching regular class cancellation was found.'},409);
+  const offerId=crypto.randomUUID(),holdId='regular-wait-'+offerId,raw=crypto.randomUUID()+crypto.randomUUID();
+  const expiresAt=new Date(Math.min(Date.now()+86400000,Date.parse(row.class_starts_at))).toISOString();
+  try{
+    await env.BOOKINGS_DB.batch([
+      env.BOOKINGS_DB.prepare(`INSERT INTO booking_holds(id,class_id,quantity,expires_at,ticket_product_code) VALUES(?,?,?,?,?)`).bind(holdId,row.class_id,quantity,expiresAt,row.ticket_product_code||'CLASS_SOCIAL'),
+      env.BOOKINGS_DB.prepare(`INSERT INTO regular_class_waitlist_offers(id,waiting_id,cancellation_booking_id,hold_id,quantity,token_hash,expires_at,actor,reason,status) VALUES(?,?,?,?,?,?,?,?,?,'SENT')`).bind(offerId,waitingId,row.cancellation_id,holdId,quantity,await memberSha256Hex(raw),expiresAt,actor,reason)
+    ]);
+  }catch(error){if(/REGULAR_WAITLIST|UNIQUE/.test(String(error?.message)))return json({error:'The cancellation, queue position, or class capacity cannot support this offer.'},409);throw error;}
+  const link=new URL('/bookings.html',request.url);link.searchParams.set('class_waitlist',raw);
+  const deadline=new Intl.DateTimeFormat('en-GB',{dateStyle:'full',timeStyle:'short',timeZone:'Europe/London'}).format(new Date(expiresAt));
+  try{await sendTransactionalEmail(env,row.customer_email,`Your private ${row.title} invitation`,brandedEmailHtml({heading:'Your class place is reserved',greeting:`Hi ${row.customer_name},`,paragraphs:[`${quantity} place(s) reserved until ${deadline} (UK time).`],buttons:[{label:'Book my reserved place',href:link.href}]}),`Book your reserved class places by ${deadline} (UK time): ${link.href}`,'bookings',{idempotencyKey:'regular-waitlist-'+offerId});}
+  catch{return json({error:'The place is still held, but email delivery could not be confirmed. Review in HQ.',offer_id:offerId},502);}
+  return json({ok:true,offer_id:offerId,expires_at:expiresAt},201);
+}
+async function expireRegularClassWaitlist(env){
+  await env.BOOKINGS_DB.prepare(`UPDATE regular_class_waitlist_offers SET status='EXPIRED' WHERE status IN ('APPROVED','SENT') AND julianday(expires_at)<=julianday('now')`).run();
+}
+async function regularClassInvitation(request,env){
+  const body=request.method==='POST'?await request.json().catch(()=>null):null;
+  const token=clean(body?.token||new URL(request.url).searchParams.get('token'),128);
+  if(!token)return json({error:'Invitation unavailable.'},410);
+  const offer=await env.BOOKINGS_DB.prepare(`SELECT o.*,w.class_id,w.customer_email,w.customer_name,w.ticket_product_code,c.title,c.starts_at,c.venue
+    FROM regular_class_waitlist_offers o JOIN waiting_list w ON w.id=o.waiting_id JOIN classes c ON c.id=w.class_id
+    WHERE o.token_hash=? AND o.status='SENT' AND julianday(o.expires_at)>julianday('now')`).bind(await memberSha256Hex(token)).first();
+  if(!offer)return json({error:'Invitation unavailable.'},410);
+  if(request.method==='GET')return json({offer:{title:offer.title,starts_at:offer.starts_at,venue:offer.venue,quantity:offer.quantity,expires_at:offer.expires_at}});
+  if(!sameOriginWrite(request)||clean(body?.email,160).toLowerCase()!==offer.customer_email.toLowerCase())return json({error:'Enter the email address used to join the waiting list.'},403);
+  if(body.action==='DECLINE'){
+    const result=await env.BOOKINGS_DB.prepare(`UPDATE regular_class_waitlist_offers SET status='DECLINED' WHERE id=? AND status='SENT'`).bind(offer.id).run();
+    return Number(result.meta?.changes)?json({ok:true}):json({error:'Invitation unavailable.'},409);
+  }
+  if(!sumUpConfigured(env))return json({error:'Online checkout temporarily unavailable.'},503);
+  const reserved=new Request(request.url,{method:'POST',headers:request.headers,body:JSON.stringify({classId:offer.class_id,quantity:offer.quantity,email:offer.customer_email,name:offer.customer_name,ticket_product_code:offer.ticket_product_code||'CLASS_SOCIAL',terms_accepted:body.terms_accepted===true})});
+  return createClassReservation(reserved,env,offer);
+}
+
 async function adminBookings(request, env, ctx) {
   const check=requireAccessAdmin(request,env);if(check.response)return check.response;
   const body=request.method==='GET'?null:await request.json().catch(()=>null);
@@ -7488,6 +7534,10 @@ async function adminBookings(request, env, ctx) {
   const id=clean(body.id,120),action=clean(body.action,40);
 
   if(action==='PROMOTE_SUNDAY_WAITING')return promoteSundayWaiting(request,env,check.state.email,body);
+  if(action==='APPROVE_REGULAR_WAITING'){
+    if(!sameOriginWrite(request))return json({error:'Invalid origin.'},403);
+    return approveRegularClassWaitlist(request,env,check.state.email,body);
+  }
 
   if(action==='REGISTER_ATTENDEES_CHECK_IN'){
     if(!await attendeeSchemaAvailable(env))return json({error:'Person-level attendance migration is required.'},503);
@@ -8404,7 +8454,7 @@ async function serveMedia(request, env, pathname) {
 
 export {sundaySessionSelection,sundaySessionProducts,announcementIsVisible,londonCalendarDate,CHRISTMAS_HOEDOWN,christmasHoedownProduct};
 export default {
-  async scheduled(event, env, ctx) { ctx.waitUntil(Promise.all([processDueCampaigns(env),processAutomaticBookingNotifications(env),Promise.resolve({delegated:true,enabled:reconciliationEnabled(env)}),processSpecialEventConfirmations(env,(to,subject,html,text,options)=>sendTransactionalEmail(env,to,subject,html,text,'events',options)),expireEventWaitlistOffers(env)])); },
+  async scheduled(event, env, ctx) { ctx.waitUntil(Promise.all([processDueCampaigns(env),processAutomaticBookingNotifications(env),Promise.resolve({delegated:true,enabled:reconciliationEnabled(env)}),processSpecialEventConfirmations(env,(to,subject,html,text,options)=>sendTransactionalEmail(env,to,subject,html,text,'events',options)),expireEventWaitlistOffers(env),expireRegularClassWaitlist(env)])); },
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const incomingPath = url.pathname;
@@ -8438,6 +8488,7 @@ export default {
       if (path === '/api/reviews' && request.method === 'GET') return publicReviews(request, env);
       if (path === '/api/reviews' && request.method === 'POST') return submitAnonymousReview(request, env);
       if (path === '/api/class-reservations' && request.method === 'POST') return createClassReservation(request, env);
+      if (path === '/api/regular-class-invitation' && ['GET','POST'].includes(request.method)) return regularClassInvitation(request,env);
       if (path === '/api/promotions/validate' && request.method === 'POST') return publicPromoValidate(request, env);
       if (path === '/api/merch-orders' && request.method === 'POST') return createMerchOrder(request, env);
       if (path === '/api/merch-order-status' && request.method === 'GET') return merchOrderStatus(request, env, url);

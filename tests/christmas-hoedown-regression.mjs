@@ -136,5 +136,20 @@ await Promise.all(Array.from({length:2},()=>request('/api/sumup-webhook',{id:los
 assert.equal(db.prepare('SELECT status FROM bookings WHERE id=?').get(mixedBooking.id).status,'PAID');
 assert.equal(db.prepare("SELECT count(*) n FROM complimentary_checkout_claims WHERE booking_id=? AND status='REDEEMED'").get(mixedBooking.id).n,2);
 assert.equal(db.prepare('SELECT count(*) n FROM booking_confirmation_jobs WHERE booking_id=?').get(mixedBooking.id).n,1);
+db.exec(readFileSync(new URL('../migrations/0045_regular_class_waitlist.sql',import.meta.url),'utf8'));
+db.exec(`INSERT INTO classes(id,title,venue,location,starts_at,ends_at,price_pence,capacity,status) VALUES('friday','Synthetic Friday','Local','Local','2099-05-08T18:00:00Z','2099-05-08T20:00:00Z',800,1,'open');
+INSERT INTO waiting_list(id,class_id,customer_name,customer_email,quantity) VALUES('friday-queue','friday','Fictional Friday','friday@example.test',1);
+INSERT INTO bookings(id,reference,class_id,customer_name,customer_email,quantity,amount_pence,status,paid_at) VALUES('friday-cancel','BS-FRIDAY-CANCEL','friday','Fictional Cancellation','cancelled@example.test',1,800,'CANCELLED',CURRENT_TIMESTAMP);
+INSERT INTO booking_holds(id,class_id,quantity,expires_at) VALUES('regular-wait-friday','friday',1,strftime('%Y-%m-%dT%H:%M:%fZ','now','+1 day'));`);
+const fridayToken='synthetic-friday-invite';
+db.prepare("INSERT INTO regular_class_waitlist_offers(id,waiting_id,cancellation_booking_id,hold_id,quantity,token_hash,expires_at,actor,reason,status) SELECT 'friday-invite','friday-queue','friday-cancel',id,1,?,expires_at,'test','test','SENT' FROM booking_holds WHERE id='regular-wait-friday'").run(createHash('sha256').update(fridayToken).digest('hex'));
+const friday=await request('/api/regular-class-invitation',{token:fridayToken,email:'friday@example.test',terms_accepted:true});
+assert.equal(friday.status,201,await friday.clone().text());
+const fridayBooking=db.prepare('SELECT * FROM bookings WHERE reference=?').get((await friday.json()).reference);
+assert.equal((await request('/api/regular-class-invitation',{token:fridayToken,email:'friday@example.test',terms_accepted:true})).status,410);
+Object.assign(checkouts.get(fridayBooking.provider_checkout_id),{status:'PAID',transaction_id:'friday-payment',transactions:[{id:'friday-payment',status:'SUCCESSFUL',amount:8,currency:'GBP'}]});
+assert.equal((await request('/api/sumup-webhook',{id:fridayBooking.provider_checkout_id,event_type:'CHECKOUT_STATUS_CHANGED'})).status,204);
+assert.equal(db.prepare("SELECT status FROM regular_class_waitlist_offers WHERE id='friday-invite'").get().status,'BOOKED');
+assert.equal(db.prepare('SELECT count(*) n FROM booking_confirmation_jobs WHERE booking_id=?').get(fridayBooking.id).n,1);
 if(process.env.CHRISTMAS_EVIDENCE){writeFileSync(`${process.env.CHRISTMAS_EVIDENCE}/synthetic-calendar.json`,JSON.stringify([event]));writeFileSync(`${process.env.CHRISTMAS_EVIDENCE}/synthetic-confirmation.html`,copy.html)}
 console.log('PASS Christmas draft seed/duplicates, unchanged flyer, £8-only tickets, synthetic checkout/payment callback, two attendees, one confirmation, full programme/venue/date/price and next-day calendar end. No real provider calls or emails.');

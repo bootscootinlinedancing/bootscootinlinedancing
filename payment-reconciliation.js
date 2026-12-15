@@ -64,6 +64,7 @@ export async function fulfilVerifiedPayment(env,kind,booking,checkout,fulfil){
   }finally{await db.prepare(`UPDATE payment_reconciliation_jobs SET lease_id=NULL,lease_until=NULL WHERE kind=? AND booking_id=? AND lease_id=?`).bind(kind,booking.id,lease).run();}
 }
 async function hasProtectedCheckout(db,kind,booking){
+  if(String(booking.hold_id||'').startsWith('regular-wait-'))return true;
   if(kind==='special')return String(booking.hold_id||'').startsWith('wait-');
   return Boolean(await db.prepare(`SELECT 1 FROM complimentary_checkout_claims WHERE booking_id=? AND status='HELD' LIMIT 1`).bind(booking.id).first());
 }
@@ -137,7 +138,7 @@ export async function recoverComplimentaryCheckout(env,{list,retrieve,regular}){
   if(!reconciliationEnabled(env))return;
   const db=env.BOOKINGS_DB;
   const row=await db.prepare(`SELECT b.* FROM bookings b WHERE b.status='PENDING' AND b.payment_provider='SUMUP' AND b.provider_checkout_id IS NULL
-    AND b.created_at<=datetime('now','-1 minute') AND EXISTS(SELECT 1 FROM complimentary_checkout_claims c WHERE c.booking_id=b.id AND c.status='HELD')
+    AND b.created_at<=datetime('now','-1 minute') AND (b.hold_id LIKE 'regular-wait-%' OR EXISTS(SELECT 1 FROM complimentary_checkout_claims c WHERE c.booking_id=b.id AND c.status='HELD'))
     AND NOT EXISTS(SELECT 1 FROM complimentary_checkout_claims c WHERE c.booking_id=b.id AND c.recovery_checked_at>datetime('now','-5 minutes'))
     ORDER BY COALESCE((SELECT MAX(c.recovery_checked_at) FROM complimentary_checkout_claims c WHERE c.booking_id=b.id),b.created_at),b.id LIMIT 1`).first();
   if(!row)return;

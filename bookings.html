@@ -326,6 +326,19 @@
 <p>Extra information for a particular class — such as parking changes, a theme or an earlier finish — will appear on that class card as an optional note.</p>
 </div>
 </section>
+<dialog id="regularInvitation" class="booking-dialog waitlist-card">
+<p class="kicker red">Private class invitation</p><h2>Book your reserved place</h2>
+<p id="regularInvitationDetails"></p>
+<form id="regularInvitationForm" hidden>
+<label>Email used to join<input type="email" name="email" required autocomplete="email"></label>
+<label class="check-row"><input type="checkbox" name="terms"><span>I accept the <a href="refunds.html">booking and cancellation policy</a>.</span></label>
+<button class="button" type="submit">Continue to secure payment</button>
+<button class="button secondary" type="button" id="declineRegularInvitation">Decline invitation</button>
+</form>
+<p role="status" id="regularInvitationMessage"></p>
+<form method="dialog"><button class="button secondary">Close</button></form>
+</dialog>
+<script src="/regular-class-invitation.js" defer></script>
 </main>
 <script src="script.js?v=96.4.133"></script>
 <script defer="" src="bookings.js?v=christmas-20261121"></script>
