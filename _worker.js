@@ -2677,7 +2677,9 @@ function bookingActionLinks(booking) {
   return { calendar, manage, directions, google };
 }
 
-function brandedEmailHtml({ heading, greeting='', paragraphs=[], detail='', buttons=[], unsubscribeUrl='' }) {
+export function brandedEmailHtml({ heading, greeting='', paragraphs=[], detail='', buttons=[], unsubscribeUrl='', artwork='' }) {
+  let eventArtwork='';
+  try{const url=new URL(artwork,'https://bootscootinlinedancing.co.uk');if(artwork&&['https://bootscootinlinedancing.co.uk','https://www.bootscootinlinedancing.co.uk'].includes(url.origin))eventArtwork=`<img src="${htmlEscape(url.href)}" alt="Event artwork" style="display:block;max-width:100%;height:auto;margin:0 0 20px">`;}catch{}
   const paragraphHtml = paragraphs.filter(Boolean).map(text => `<p style="font-size:17px;line-height:1.65;margin:0 0 18px">${htmlEscape(text)}</p>`).join('');
   const buttonHtml = buttons.map(button => emailButton(button.label, button.href, button.secondary)).join('');
   return `<div style="background:#f2eadc;padding:24px 10px;font-family:Arial,sans-serif;color:#211515">
@@ -2685,7 +2687,7 @@ function brandedEmailHtml({ heading, greeting='', paragraphs=[], detail='', butt
       <img src="${BRAND_LOGO_URL}" alt="Boot Scootin’ Line Dancing" width="180" style="display:block;max-width:180px;height:auto;margin:0 0 22px">
       <h1 style="font-size:29px;line-height:1.2;margin:0 0 22px;color:#211515">${htmlEscape(heading)}</h1>
       ${greeting ? `<p style="font-size:18px;margin:0 0 22px">${htmlEscape(greeting)}</p>` : ''}
-      ${paragraphHtml}
+      ${eventArtwork}${paragraphHtml}
       ${detail ? `<div style="border-left:5px solid #a71924;background:#f7ead5;padding:15px 16px;margin:22px 0;font-size:16px;line-height:1.55">${htmlEscape(detail)}</div>` : ''}
       ${buttonHtml ? `<div style="margin:24px 0">${buttonHtml}</div>` : ''}
       <p style="font-size:17px;line-height:1.6;margin:24px 0 0">Nora<br><strong>Boot Scootin’ Line Dancing</strong></p>
@@ -8386,7 +8388,7 @@ export default {
         return createSpecialEventReservation(request,env,{sumUpFetch:specialEventSumUpFetch,resolveCustomerIdentity});
       }
       if (path === '/api/event-waiting-list' && ['GET','POST','DELETE'].includes(request.method)) {
-        return publicEventWaitlist(request,env,(to,subject,html,text,options)=>sendTransactionalEmail(env,to,subject,html,text,'events',options));
+        return publicEventWaitlist(request,env,(to,subject,html,text,options)=>sendTransactionalEmail(env,to,subject,html,text,'events',options),brandedEmailHtml);
       }
       if (path === '/api/event-waiting-list-offer' && ['GET','POST'].includes(request.method)) {
         return publicEventWaitlistOffer(request,env,{reserve:(reservedRequest,context,reservationOptions)=>createSpecialEventReservation(reservedRequest,context,{sumUpFetch:specialEventSumUpFetch,resolveCustomerIdentity},reservationOptions)});
@@ -8452,7 +8454,7 @@ export default {
       if (path === '/api/admin/event-waiting-list') {
         const check=requireAccessAdmin(request,env);if(check.response)return check.response;
         if(request.method==='POST'&&(!request.headers.get('Origin')||!sameOriginWrite(request)))return json({error:'This HQ request could not be verified.'},403);
-        return adminEventWaitlist(request,env,check.state,{sendEmail:(to,subject,html,text,options)=>sendTransactionalEmail(env,to,subject,html,text,'events',options)});
+        return adminEventWaitlist(request,env,check.state,{renderEmail:brandedEmailHtml,sendEmail:(to,subject,html,text,options)=>sendTransactionalEmail(env,to,subject,html,text,'events',options)});
       }
       if (path === '/api/admin/special-event-owner-payment-test' && request.method === 'POST') {
         const check=requireAccessAdmin(request,env);if(check.response)return check.response;

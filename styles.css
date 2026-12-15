@@ -10510,3 +10510,12 @@ body:not(.ranch-v91):not(.ranch-body):not(.admin-login-body) header .public-bran
     padding:22px 16px;
   }
 }
+.waitlist-card{box-sizing:border-box;width:min(94vw,44rem);max-width:100%;margin-inline:auto;padding:clamp(1rem,4vw,2rem);border:1px solid #ac2934;border-radius:1rem;background:#170d0e;color:#fff1dc;box-shadow:0 0 1.5rem #bd192630}
+.waitlist-card h1,.waitlist-card h2{font-size:clamp(1.45rem,4vw,2.25rem);line-height:1.15;margin:.4rem 0 1rem}
+.waitlist-card .form-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,14rem),1fr));gap:.8rem}
+.waitlist-card label:not(.check-row){display:grid;gap:.35rem}
+.waitlist-card input:not([type=checkbox]):not([type=hidden]){box-sizing:border-box;width:100%;min-height:44px;padding:.6rem .75rem;background:#241416;color:#fff1dc;border:1px solid #a67474;border-radius:.4rem;font:inherit}
+.waitlist-card input:focus-visible,.waitlist-card a:focus-visible,.waitlist-card button:focus-visible{outline:2px solid #ff8490;outline-offset:3px}
+.waitlist-card fieldset,.waitlist-card .waitlist-summary,.waitlist-card .form-message:not(:empty){min-inline-size:0;border:1px solid #80323b;border-radius:.65rem;padding:.85rem;margin:1rem 0;background:#281619}
+.waitlist-card button[type=submit]{min-height:48px;width:100%;margin-top:.65rem}
+.waitlist-card .form-message a{margin-top:.65rem}
