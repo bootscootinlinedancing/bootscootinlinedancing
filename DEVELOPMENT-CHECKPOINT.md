@@ -1,5 +1,7 @@
 # Waiting list and complimentary admission development
 
+- Freeze verification: synthetic Worker tests passed concurrent group checkout (one winner), cancellation and separate £0 rebooking on two dates, and concurrent reference recovery followed by delayed capture and duplicate callbacks with one confirmation job. Fixed purchaser greetings for fallback recipients. Regular-class invitations (current promotion handles Sunday Sessions only), authenticated HQ/finance, and customer ticket/QR browser verification remain open.
+
 - Multi-code checkout can accept distinct recipient emails when all codes belong to one original paid group booking and the checkout email matches its purchaser. The atomic claim rechecks the attendee linkage. The four-place code ceiling matches regular checkout’s four-ticket ceiling. Mixed payments keep capacity and claims held while unresolved; scheduled recovery looks up the original reference without issuing a second checkout.
 
 - Multi-code checkout is wired to the booking form and Worker. Synthetic Worker routes exercise two and four free places, three places with one paid, payment failure, and eligible restoration. Mixed checkouts with uncertain creation retain claims for review; the dedicated reference-recovery and browser/finance paths still require follow-up before release.

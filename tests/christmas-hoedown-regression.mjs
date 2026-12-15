@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {readFileSync,writeFileSync,existsSync} from 'node:fs';
 import {DatabaseSync} from 'node:sqlite';
 import {createHash} from 'node:crypto';
+import {recoverComplimentaryCheckout} from '../payment-reconciliation.js';
 const root=new URL('../',import.meta.url);
 const schema=readFileSync(new URL('fixtures/schema-only-20261112.sql',import.meta.url),'utf8');
 const migration=readFileSync(new URL('../migrations/0042_christmas_hoedown.sql',import.meta.url),'utf8');
@@ -102,9 +103,38 @@ const groupCodes=originalAttendees.map((attendee,index)=>{
 });
 const groupRequest={...freeBody,email:originalGroup.customer_email,quantity:2,promo_code:'',promo_codes:groupCodes};
 assert.equal((await request('/api/class-reservations',{...groupRequest,email:'outsider@example.test'})).status,400);
-const groupBooking=await request('/api/class-reservations',groupRequest);
+const attempts=await Promise.all([request('/api/class-reservations',groupRequest),request('/api/class-reservations',groupRequest)]);
+assert.equal(attempts.filter(result=>result.status===201).length,1);
+const groupBooking=attempts.find(result=>result.status===201);
 assert.equal(groupBooking.status,201,await groupBooking.clone().text());
-assert.equal((await groupBooking.json()).total_pence,0);
+const groupResult=await groupBooking.json();
+assert.equal(groupResult.total_pence,0);
 assert.equal((await request('/api/class-reservations',groupRequest)).status,400);
+assert.equal((await request('/api/booking-cancel',{token:groupResult.secure_token})).status,200);
+db.exec("INSERT INTO classes(id,title,venue,location,starts_at,ends_at,price_pence,capacity,status) VALUES('synthetic-second-date','Synthetic second class','Local venue','Local address','2027-12-31T18:00:00Z','2027-12-31T20:00:00Z',800,10,'open')");
+for(const [index,attendee] of originalAttendees.entries()){
+  const response=await request('/api/class-reservations',{...freeBody,classId:index?'synthetic-second-date':'synthetic-free-class',email:attendee.snapshot_email||originalGroup.customer_email,promo_code:groupCodes[index]});
+  assert.equal(response.status,201,await response.clone().text());
+  assert.equal((await response.json()).total_pence,0);
+}
+const mixedBody={...freeBody,email:'synthetic-multi-3@example.test',quantity:3,promo_code:'',promo_codes:['GROUP-3-0','GROUP-3-1']};
+const mixed=await request('/api/class-reservations',mixedBody);
+assert.equal(mixed.status,201,await mixed.clone().text());
+const mixedBooking=db.prepare('SELECT * FROM bookings WHERE reference=?').get((await mixed.json()).reference);
+const lostId=mixedBooking.provider_checkout_id;
+const pendingCheckout=checkouts.get(lostId);
+db.prepare("UPDATE bookings SET provider_checkout_id=NULL,created_at='2001-01-01' WHERE id=?").run(mixedBooking.id);
+env.PAYMENT_RECONCILIATION_ENABLED='true';
+let lookups=0;
+const recovery={list:async reference=>{lookups++;assert.equal(reference,mixedBooking.reference);return [pendingCheckout]},retrieve:async()=>pendingCheckout,regular:(booking,provider)=>mod.applySumUpCheckoutState(env,booking,provider)};
+await Promise.all([recoverComplimentaryCheckout(env,recovery),recoverComplimentaryCheckout(env,recovery)]);
+assert.equal(lookups,1);
+assert.equal(db.prepare('SELECT provider_checkout_id FROM bookings WHERE id=?').get(mixedBooking.id).provider_checkout_id,lostId);
+assert.equal(db.prepare("SELECT count(*) n FROM complimentary_checkout_claims WHERE booking_id=? AND status='HELD'").get(mixedBooking.id).n,2);
+Object.assign(pendingCheckout,{status:'PAID',transaction_id:'mixed-late-capture',transactions:[{id:'mixed-late-capture',status:'SUCCESSFUL',amount:8,currency:'GBP'}]});
+await Promise.all(Array.from({length:2},()=>request('/api/sumup-webhook',{id:lostId,event_type:'CHECKOUT_STATUS_CHANGED'})));
+assert.equal(db.prepare('SELECT status FROM bookings WHERE id=?').get(mixedBooking.id).status,'PAID');
+assert.equal(db.prepare("SELECT count(*) n FROM complimentary_checkout_claims WHERE booking_id=? AND status='REDEEMED'").get(mixedBooking.id).n,2);
+assert.equal(db.prepare('SELECT count(*) n FROM booking_confirmation_jobs WHERE booking_id=?').get(mixedBooking.id).n,1);
 if(process.env.CHRISTMAS_EVIDENCE){writeFileSync(`${process.env.CHRISTMAS_EVIDENCE}/synthetic-calendar.json`,JSON.stringify([event]));writeFileSync(`${process.env.CHRISTMAS_EVIDENCE}/synthetic-confirmation.html`,copy.html)}
 console.log('PASS Christmas draft seed/duplicates, unchanged flyer, £8-only tickets, synthetic checkout/payment callback, two attendees, one confirmation, full programme/venue/date/price and next-day calendar end. No real provider calls or emails.');
