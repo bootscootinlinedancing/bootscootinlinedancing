@@ -113,7 +113,8 @@ export async function reconciliationWarnings(env){
   const jobs=(await env.BOOKINGS_DB.prepare(`SELECT kind,booking_id,checkout_id,code,updated_at FROM payment_reconciliation_jobs WHERE state='REVIEW' OR (state='WAIT' AND updated_at<datetime('now','-30 minutes')) ORDER BY updated_at LIMIT 50`).all()).results||[];
   const incomplete=(await env.BOOKINGS_DB.prepare(`SELECT 'special' kind,b.id booking_id,b.provider_checkout_id checkout_id,'PAYMENT_PAID_FULFILMENT_REVIEW' code,b.paid_at updated_at FROM special_event_bookings b WHERE b.status='PAID' AND b.payment_provider='SUMUP' AND ((SELECT COUNT(*) FROM special_event_attendees a WHERE a.booking_id=b.id AND a.status='ACTIVE')<>b.quantity OR NOT EXISTS(SELECT 1 FROM special_event_confirmation_outbox o WHERE o.booking_id=b.id)) LIMIT 25`).all()).results||[];
   const unresolved=(await env.BOOKINGS_DB.prepare(`SELECT 'special' kind,id booking_id,reference, NULL checkout_id,'PAYMENT_CHECKOUT_REFERENCE_REVIEW' code,updated_at FROM special_event_bookings WHERE hold_id LIKE 'wait-%' AND status='PENDING' AND provider_checkout_id IS NULL ORDER BY created_at LIMIT 25`).all()).results||[];
-  return [...unresolved,...jobs,...incomplete];
+  const complimentary=(await env.BOOKINGS_DB.prepare(`SELECT 'regular' kind,b.id booking_id,b.reference,NULL checkout_id,'PAYMENT_CHECKOUT_REFERENCE_REVIEW' code,b.created_at updated_at FROM bookings b WHERE b.status='PENDING' AND b.provider_checkout_id IS NULL AND EXISTS(SELECT 1 FROM complimentary_checkout_claims c WHERE c.booking_id=b.id AND c.status='HELD') LIMIT 25`).all()).results||[];
+  return [...unresolved,...complimentary,...jobs,...incomplete];
 }
 
 export async function recoverWaitlistCheckout(env,{list,retrieve,special}){
@@ -130,4 +131,23 @@ export async function recoverWaitlistCheckout(env,{list,retrieve,special}){
   verifiedTransaction(candidate,checkout,env.SUMUP_MERCHANT_CODE);
   const attached=await env.BOOKINGS_DB.prepare(`UPDATE special_event_bookings SET provider_checkout_id=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='PENDING' AND provider_checkout_id IS NULL`).bind(candidate.provider_checkout_id,row.id).run();
   if(Number(attached.meta?.changes)&&['PAID','FAILED','EXPIRED'].includes(checkout.status))await special(candidate,checkout);
+}
+
+export async function recoverComplimentaryCheckout(env,{list,retrieve,regular}){
+  if(!reconciliationEnabled(env))return;
+  const db=env.BOOKINGS_DB;
+  const row=await db.prepare(`SELECT b.* FROM bookings b WHERE b.status='PENDING' AND b.payment_provider='SUMUP' AND b.provider_checkout_id IS NULL
+    AND b.created_at<=datetime('now','-1 minute') AND EXISTS(SELECT 1 FROM complimentary_checkout_claims c WHERE c.booking_id=b.id AND c.status='HELD')
+    AND NOT EXISTS(SELECT 1 FROM complimentary_checkout_claims c WHERE c.booking_id=b.id AND c.recovery_checked_at>datetime('now','-5 minutes'))
+    ORDER BY COALESCE((SELECT MAX(c.recovery_checked_at) FROM complimentary_checkout_claims c WHERE c.booking_id=b.id),b.created_at),b.id LIMIT 1`).first();
+  if(!row)return;
+  const lock=await db.prepare(`UPDATE complimentary_checkout_claims SET recovery_checked_at=CURRENT_TIMESTAMP WHERE booking_id=? AND status='HELD' AND (recovery_checked_at IS NULL OR recovery_checked_at<=datetime('now','-5 minutes'))`).bind(row.id).run();
+  if(!Number(lock.meta?.changes))return;
+  const matches=await list(row.reference);
+  if(!Array.isArray(matches)||matches.length!==1||matches[0]?.checkout_reference!==row.reference||typeof matches[0]?.id!=='string'||!matches[0].id)return;
+  const found=await retrieve('regular',matches[0].id);
+  const candidate={...row,provider_checkout_id:matches[0].id};
+  verifiedTransaction(candidate,found,env.SUMUP_MERCHANT_CODE);
+  const updated=await db.prepare(`UPDATE bookings SET provider_checkout_id=? WHERE id=? AND status='PENDING' AND provider_checkout_id IS NULL`).bind(candidate.provider_checkout_id,row.id).run();
+  if(Number(updated.meta?.changes)&&['PAID','FAILED','EXPIRED'].includes(found.status))await regular(candidate,found);
 }

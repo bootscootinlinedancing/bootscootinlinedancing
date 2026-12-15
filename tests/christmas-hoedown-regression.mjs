@@ -92,5 +92,19 @@ assert.equal(db.prepare("SELECT active FROM promotion_codes WHERE id='synthetic-
 const beforeRetry=providerCalls.length;
 assert.equal((await request('/api/class-reservations',freeBody)).status,201);
 assert.equal(providerCalls.length,beforeRetry);
+const originalGroup=db.prepare('SELECT * FROM bookings WHERE class_id=? AND status=?').get(id,'PAID');
+const originalAttendees=db.prepare('SELECT id,snapshot_email FROM booking_attendees WHERE booking_id=? ORDER BY place_number').all(originalGroup.id);
+const groupCodes=originalAttendees.map((attendee,index)=>{
+  const code=`ORIGINAL-GROUP-${index}`,recipient=attendee.snapshot_email||originalGroup.customer_email;
+  db.prepare("INSERT INTO promotion_codes(id,promotion_id,code,customer_email,issued_reason,active) VALUES(?,'synthetic-complimentary',?,?,'COMPLIMENTARY_CLASS',1)").run(code,code,recipient);
+  db.prepare("INSERT INTO complimentary_admission_entitlements(id,campaign_id,promotion_code_id,source_booking_id,source_attendee_id,recipient_name,recipient_email) VALUES(?,'synthetic-campaign',?,?,?,'Synthetic group attendee',?)").run(code,code,originalGroup.id,attendee.id,recipient);
+  return code;
+});
+const groupRequest={...freeBody,email:originalGroup.customer_email,quantity:2,promo_code:'',promo_codes:groupCodes};
+assert.equal((await request('/api/class-reservations',{...groupRequest,email:'outsider@example.test'})).status,400);
+const groupBooking=await request('/api/class-reservations',groupRequest);
+assert.equal(groupBooking.status,201,await groupBooking.clone().text());
+assert.equal((await groupBooking.json()).total_pence,0);
+assert.equal((await request('/api/class-reservations',groupRequest)).status,400);
 if(process.env.CHRISTMAS_EVIDENCE){writeFileSync(`${process.env.CHRISTMAS_EVIDENCE}/synthetic-calendar.json`,JSON.stringify([event]));writeFileSync(`${process.env.CHRISTMAS_EVIDENCE}/synthetic-confirmation.html`,copy.html)}
 console.log('PASS Christmas draft seed/duplicates, unchanged flyer, £8-only tickets, synthetic checkout/payment callback, two attendees, one confirmation, full programme/venue/date/price and next-day calendar end. No real provider calls or emails.');

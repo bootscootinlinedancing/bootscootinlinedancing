@@ -186,7 +186,9 @@ CREATE UNIQUE INDEX complimentary_source_attendee_unique
 CREATE TABLE complimentary_checkout_claims (
   booking_id TEXT NOT NULL REFERENCES bookings(id),
   entitlement_id TEXT NOT NULL REFERENCES complimentary_admission_entitlements(id),
+  group_source_booking_id TEXT REFERENCES bookings(id),
   discount_pence INTEGER NOT NULL CHECK(discount_pence>0),
+  recovery_checked_at TEXT,
   status TEXT NOT NULL DEFAULT 'HELD' CHECK(status IN ('HELD','REDEEMED','RELEASED','RESTORED')),
   PRIMARY KEY(booking_id,entitlement_id)
 );
@@ -197,8 +199,13 @@ BEGIN
   UPDATE promotion_codes SET active=0 WHERE active=1 AND id=(
     SELECT e.promotion_code_id FROM complimentary_admission_entitlements e JOIN bookings b ON b.id=NEW.booking_id
     WHERE e.id=NEW.entitlement_id AND e.status IN ('ISSUED','EMAILED')
-      AND b.status='PENDING' AND lower(b.customer_email)=lower(e.recipient_email));
+      AND b.status='PENDING' AND (lower(b.customer_email)=lower(e.recipient_email) OR EXISTS(
+        SELECT 1 FROM bookings original JOIN booking_attendees a ON a.booking_id=original.id
+        WHERE original.id=NEW.group_source_booking_id AND original.id=e.source_booking_id AND a.id=e.source_attendee_id
+          AND original.quantity>1 AND original.status='PAID' AND COALESCE(original.refund_status,'')<>'REFUNDED'
+          AND COALESCE(a.attendance_status,'EXPECTED')<>'CANCELLED' AND lower(trim(original.customer_email))=lower(b.customer_email))));
   SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,'COMPLIMENTARY_CODE_UNAVAILABLE') END;
+  UPDATE booking_holds SET expires_at='9999-12-31T23:59:59.000Z' WHERE id=(SELECT hold_id FROM bookings WHERE id=NEW.booking_id AND amount_pence>0);
 END;
 CREATE TRIGGER complimentary_checkout_settle AFTER UPDATE OF status ON bookings
 WHEN OLD.status='PENDING' AND NEW.status='PAID'
