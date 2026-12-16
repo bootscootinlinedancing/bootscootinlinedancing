@@ -24,11 +24,24 @@ try{
     const env={BOOKINGS_DB:{prepare,async batch(statements){db.exec('BEGIN');try{const result=await Promise.all(statements.map(s=>s.run()));db.exec('COMMIT');return result}catch(error){db.exec('ROLLBACK');throw error}}}};
     const mail=[];const send=async(to,subject,html,text)=>mail.push({to,subject,html,text});
     const page=await browser.newPage({viewport:{width,height:900},serviceWorkers:'block'});
+    let retried=false;
     const errors=[];page.on('pageerror',error=>errors.push(error.message));
     const snapshot=async name=>{assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),name+' overflow');await page.screenshot({path:`${out}/${view}-${name}.png`,fullPage:false});};
     await page.route('**/*',async route=>{
       const raw=route.request(),url=new URL(raw.url());
       if(url.origin!==base&&raw.resourceType()!=='image')return route.fulfill({status:204});
+      if(url.pathname==='/ranch/api/admin/bootstrap')return route.fulfill({json:{mode:'protected',authentication:{access_verified:true,authorised:true,email:'owner@example.test'},configured:{database:true},connections:{},setup_steps:[],summary:{},classes:[],upcoming:[],recent_bookings:[],activity:[],alerts:[]}});
+      if(url.pathname==='/ranch/api/admin/bookings'){
+        if(raw.method()==='PATCH'){
+          assert.deepEqual(raw.postDataJSON(),{id:'fixture-offer',action:'RETRY_REGULAR_WAITING'});
+          retried=true;
+          return route.fulfill({json:{ok:true}});
+        }
+        return route.fulfill({json:{bookings:[],stats:{},waiting:[{id:'fixture-waiter',customer_name:'Synthetic Friday Dancer',class_title:'Friday class — isolated test',starts_at:'2027-05-07T18:30:00Z',status:'OFFERED',retry_offer_id:retried?null:'fixture-offer'}]}});
+      }
+      if(url.pathname==='/ranch/api/admin/event-waiting-list')return route.fulfill({json:{entries:[],audit:[]}});
+      if(url.pathname==='/ranch/api/admin/complimentary-admission-campaign')return route.fulfill({json:{campaign:{email_status:'NOT_PREPARED'},summary:{registered_attendees:3,eligible_admissions:3,unique_recipient_emails:2},send_enabled:false}});
+      if(url.pathname.startsWith('/ranch/api/'))return route.fulfill({json:{}});
       const request=new Request(url,{method:raw.method(),headers:raw.headers(),body:raw.postData()||undefined});
       let response;
       if(url.pathname==='/api/event-waiting-list')response=await publicEventWaitlist(request,env,send,brandedEmailHtml);
@@ -129,6 +142,26 @@ try{
     assert.equal(paidRelease,410);
     assert.equal(db.prepare("SELECT status FROM special_event_bookings WHERE id='guard'").get().status,'PAID');
     assert.equal(db.prepare('SELECT authorised_inventory FROM special_event_waitlist_settings').get().authorised_inventory,0);
+    await page.goto(base+'/ranch.html');
+    await page.waitForFunction(()=>!document.body.classList.contains('hq-access-pending'),{},{timeout:8000});
+    const openView=async name=>{
+      const link=page.locator(`[data-view="${name}"]`).first();
+      const menu=page.locator('#ranch91Menu');
+      if(await menu.isVisible()&&await menu.getAttribute('aria-expanded')!=='true')await menu.click();
+      await link.click();
+    };
+    await openView('bookings');
+    const retryButton=page.locator('[data-retry-regular-waiting]');
+    await retryButton.waitFor();
+    await retryButton.scrollIntoViewIfNeeded();
+    await snapshot('hq-invitation-retry');
+    page.once('dialog',dialog=>dialog.accept());
+    await retryButton.click();
+    await retryButton.waitFor({state:'hidden'});
+    assert(retried);
+    await openView('waiting-lists');
+    await page.getByText('Registered attendees',{exact:true}).waitFor();
+    await snapshot('hq-complimentary-campaign');
     assert.deepEqual(errors,[]);
     await page.close();
     db.close();
