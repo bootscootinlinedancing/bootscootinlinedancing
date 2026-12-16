@@ -958,14 +958,16 @@
     qrForm.className='ranch-form-grid';
     qrForm.innerHTML='<label>Class ticket QR<input name="qr" required autocomplete="off" maxlength="100" placeholder="Scan or paste the ticket code"></label><button class="button compact">Check in ticket</button><p role="status"></p>';
     $('#complimentaryAttendanceForm')?.closest('section')?.before(qrForm);
+    const submitQr=qr=>bookingAdminAction({action:'CLASS_QR_CHECK_IN',class_id:c.id,qr});
+    window.mountClassCameraScanner?.(qrForm,submitQr);
     qrForm.addEventListener('submit',async event=>{
       event.preventDefault();
       const status=qrForm.querySelector('[role=status]'),button=qrForm.querySelector('button');
       button.disabled=true;
       try{
-        await bookingAdminAction({action:'CLASS_QR_CHECK_IN',class_id:c.id,qr:qrForm.elements.qr.value.trim()});
-        qrForm.reset();status.textContent='Ticket checked in.';
-      }catch(error){status.textContent=error.message;}
+        const result=await submitQr(qrForm.elements.qr.value.trim());
+        qrForm.reset();status.dataset.scanResult='ok';status.textContent=`Checked in: ${result.attendee_name}`;
+      }catch(error){status.dataset.scanResult=error.code==='CLASS_QR_ALREADY_CHECKED_IN'?'duplicate':'invalid';status.textContent=error.message;}
       finally{button.disabled=false;qrForm.elements.qr.focus();}
     });
     const surface=panel.querySelector('.checkin-surface');

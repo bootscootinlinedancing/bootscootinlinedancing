@@ -7587,11 +7587,14 @@ async function adminBookings(request, env, ctx) {
   if(action==='CLASS_QR_CHECK_IN'){
     const match=/^BSCLASS:([0-9a-f-]{36})$/i.exec(clean(body.qr,100)),classId=clean(body.class_id,120);
     if(!match||!classId)return json({error:'Scan a class ticket with the correct class register open.'},400);
-    const ticket=await env.BOOKINGS_DB.prepare(`SELECT 1 FROM booking_attendees a JOIN bookings b ON b.id=a.booking_id WHERE a.id=? AND a.class_id=? AND b.class_id=a.class_id AND b.status='PAID' AND a.attendance_status='EXPECTED' AND a.place_number<=b.quantity`).bind(match[1],classId).first();
-    if(!ticket)return json({error:'Ticket is invalid, cancelled, already checked in or for another class.'},409);
+    const ticket=await env.BOOKINGS_DB.prepare(`SELECT a.snapshot_name,a.attendance_status,a.class_id FROM booking_attendees a JOIN bookings b ON b.id=a.booking_id WHERE a.id=? AND b.class_id=a.class_id AND b.status='PAID' AND a.attendance_status<>'CANCELLED' AND a.place_number<=b.quantity`).bind(match[1]).first();
+    if(!ticket)return json({error:'Ticket is invalid or cancelled.',code:'CLASS_QR_INVALID'},409);
+    if(ticket.class_id!==classId)return json({error:'This ticket is for another class.',code:'CLASS_QR_WRONG_CLASS'},409);
+    if(ticket.attendance_status==='ATTENDED')return json({error:`${ticket.snapshot_name} is already checked in.`,code:'CLASS_QR_ALREADY_CHECKED_IN'},409);
     const result=await checkInBookingAttendee(env,{attendeeId:match[1],actor:check.state.email,classId,operationId:crypto.randomUUID(),reason:'Class ticket QR scan'});
-    if(result.error||result.idempotent)return json({error:result.error||'Ticket has already been checked in.'},result.status||409);
-    return json({ok:true});
+    if(result.error)return json({error:result.error,code:'CLASS_QR_INVALID'},result.status||409);
+    if(result.idempotent)return json({error:`${ticket.snapshot_name} is already checked in.`,code:'CLASS_QR_ALREADY_CHECKED_IN'},409);
+    return json({ok:true,attendee_name:ticket.snapshot_name});
   }
 
   if(action==='PROMOTE_SUNDAY_WAITING')return promoteSundayWaiting(request,env,check.state.email,body);
