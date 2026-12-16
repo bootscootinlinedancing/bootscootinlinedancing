@@ -151,5 +151,31 @@ Object.assign(checkouts.get(fridayBooking.provider_checkout_id),{status:'PAID',t
 assert.equal((await request('/api/sumup-webhook',{id:fridayBooking.provider_checkout_id,event_type:'CHECKOUT_STATUS_CHANGED'})).status,204);
 assert.equal(db.prepare("SELECT status FROM regular_class_waitlist_offers WHERE id='friday-invite'").get().status,'BOOKED');
 assert.equal(db.prepare('SELECT count(*) n FROM booking_confirmation_jobs WHERE booking_id=?').get(fridayBooking.id).n,1);
+const fridayTickets=(await (await request('/api/booking-status?token='+fridayBooking.secure_token)).json()).admission_tickets;
+assert.equal(fridayTickets.length,1);
+assert.match(fridayTickets[0].qr,/^BSCLASS:[0-9a-f-]{36}$/);
+assert.equal((await (await request('/api/booking-status?reference='+fridayBooking.reference)).json()).admission_tickets,undefined);
+const scan=()=>mod.default.fetch(new Request('https://bootscootinlinedancing.co.uk/api/admin/bookings',{method:'PATCH',headers:{Origin:'https://bootscootinlinedancing.co.uk','Content-Type':'application/json','Cf-Access-Authenticated-User-Email':env.ADMIN_EMAIL},body:JSON.stringify({action:'CLASS_QR_CHECK_IN',class_id:'friday',qr:fridayTickets[0].qr})}),env,{});
+assert.equal((await scan()).status,200);
+assert.equal((await scan()).status,409);
+for(const [offset,band,restored] of [[48,'FULL_REFUND',true],[25,'CLASS_CREDIT',true],[24,'CLASS_CREDIT',true],[23+59/60,'LATE_CANCELLATION',false],[-1,'LATE_CANCELLATION',false]]){
+  const key='BOUNDARY-'+Math.round(offset*60),email='boundary@example.test';
+  db.prepare("INSERT INTO promotion_codes(id,promotion_id,code,customer_email,issued_reason,active) VALUES(?,'synthetic-complimentary',?,?,'COMPLIMENTARY_CLASS',1)").run(key,key,email);
+  db.prepare("INSERT INTO complimentary_admission_entitlements(id,campaign_id,promotion_code_id,recipient_name,recipient_email) VALUES(?,'synthetic-campaign',?,'Synthetic boundary',?)").run(key,key,email);
+  const booked=await request('/api/class-reservations',{...freeBody,email,promo_code:key});
+  assert.equal(booked.status,201,await booked.clone().text());
+  const receipt=await booked.json(),RealDate=Date;
+  const now=Date.parse('2027-12-30T19:00:00Z')-Math.round(offset*3600000);
+  globalThis.Date=class extends RealDate{static now(){return now}constructor(...args){super(...(args.length?args:[now]))}};
+  try{
+    const response=await request('/api/booking-cancel',{token:receipt.secure_token});
+    assert.equal(response.status,200,await response.clone().text());
+    const outcome=await response.json();
+    assert.equal(outcome.band,band);
+    assert.equal(outcome.refund_status,restored?'COMPLIMENTARY_RESTORED':'COMPLIMENTARY_USED');
+    assert.equal(db.prepare('SELECT active FROM promotion_codes WHERE id=?').get(key).active,Number(restored));
+    assert.deepEqual((await (await request('/api/booking-status?token='+receipt.secure_token)).json()).admission_tickets,[]);
+  }finally{globalThis.Date=RealDate;}
+}
 if(process.env.CHRISTMAS_EVIDENCE){writeFileSync(`${process.env.CHRISTMAS_EVIDENCE}/synthetic-calendar.json`,JSON.stringify([event]));writeFileSync(`${process.env.CHRISTMAS_EVIDENCE}/synthetic-confirmation.html`,copy.html)}
 console.log('PASS Christmas draft seed/duplicates, unchanged flyer, £8-only tickets, synthetic checkout/payment callback, two attendees, one confirmation, full programme/venue/date/price and next-day calendar end. No real provider calls or emails.');

@@ -68,6 +68,9 @@
       <dt>Status</dt><dd>${esc(String(b.status||'PENDING').replaceAll('_',' '))}</dd>
     </dl>`;
 
+    let tickets=document.querySelector('#classAdmissionTickets');
+    if(!tickets){tickets=document.createElement('section');tickets.id='classAdmissionTickets';details.after(tickets);}
+    renderClassTickets(tickets,b.admission_tickets);
     if(portalLink){
       const portal=new URL('/my-bookings.html',window.location.origin);
       portal.searchParams.set('token',customerToken||token||'');
@@ -79,7 +82,7 @@
       cancelButton.disabled=!b.can_cancel;
     }else panel.hidden=true;
 
-    if(confirmed&&token&&!confirmationClaimStarted){
+    if(confirmed&&token&&!params.has('tickets')&&!confirmationClaimStarted){
       confirmationClaimStarted=true;
       fetch('/api/booking-confirmed-claim',{
         method:'POST',headers:{'Content-Type':'application/json'},credentials:'same-origin',body:JSON.stringify({token})

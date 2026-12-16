@@ -3308,6 +3308,10 @@ async function createClassReservation(request, env, regularOffer=null) {
   try{
     if(await attendeeSchemaAvailable(env))attendeeRows=await bookingAttendeeRows(env,{bookingId:id,classId,quantity,lead:{name,email,customerId:customer.id},guests:guestInputs});
     if(sundayDetails&&await attendeeSchemaAvailable(env))attendeeRows=completeSundayAttendeeRows(attendeeRows,{bookingId:id,classId,details:sundayDetails});
+    else if(attendeeRows.length&&!anniversaryClass&&!isChristmasHoedown(classRow)){
+      const allocated=new Set(attendeeRows.map(row=>row.place_number));
+      for(let place=2;place<=quantity;place++)if(!allocated.has(place))attendeeRows.push({id:crypto.randomUUID(),booking_id:id,class_id:classId,place_number:place,role:'GUEST',snapshot_name:`Guest ${place-1}`,snapshot_email:null,normalized_email:null,customer_id:null});
+    }
   }catch(error){
     return json({error:error?.message||'Guest ticket details are invalid.'},400);
   }
@@ -4141,6 +4145,11 @@ async function bookingStatus(request,env,url){
   }
   if(!booking)return json({error:'Booking not found.'},404);
   booking=await syncSumUpBooking(env,booking);
+  let admissionTickets=[];
+  if(token&&booking.status==='PAID'&&await attendeeSchemaAvailable(env)){
+    const rows=await env.BOOKINGS_DB.prepare(`SELECT id,place_number,snapshot_name FROM booking_attendees WHERE booking_id=? AND class_id=? AND place_number<=? AND attendance_status<>'CANCELLED' ORDER BY place_number`).bind(booking.id,booking.class_id,booking.quantity).all();
+    admissionTickets=(rows.results||[]).map(row=>({place:row.place_number,name:row.snapshot_name,qr:`BSCLASS:${row.id}`}));
+  }
   const hours=(new Date(booking.starts_at)-new Date())/3600000;
   const guidance=await fullyComplimentary(env,booking)
     ?'Cancel at least 24 hours before the class to reuse your complimentary code or codes. No cash refund is due.'
@@ -4151,6 +4160,7 @@ async function bookingStatus(request,env,url){
     venue:booking.venue,location:booking.location,quantity:booking.quantity,amount_pence:booking.amount_pence,ticket_type:booking.ticket_type,ticket_entry_time:booking.ticket_entry_time,
     ticket_product_code:booking.ticket_product_code,ticket_product_label:booking.ticket_product_label,ticket_unit_price_pence:booking.ticket_unit_price_pence,
     ticket_starts_at:booking.ticket_starts_at,ticket_ends_at:booking.ticket_ends_at,ticket_entry_at:booking.ticket_entry_at,
+    ...(token?{admission_tickets:admissionTickets}:{}),
     payment_enabled:sumUpConfigured(env),can_cancel:['PENDING','PAID'].includes(booking.status),
     cancellation_guidance:guidance,refund_outcome:['COMPLIMENTARY_RESTORED','COMPLIMENTARY_USED'].includes(booking.refund_status)
       ?complimentaryCancellationMessage(booking.refund_status==='COMPLIMENTARY_RESTORED'):booking.refund_status||''
@@ -4211,7 +4221,8 @@ async function serveBookingConfirmed(request,env){
   headers.set('Cache-Control','no-store, no-cache, must-revalidate');
   headers.set('Set-Cookie',bookingConfirmedCookie('',0));
   const template=await asset.text();
-  const body=template.replace('<!--BOOKING_CONFIRMED_SUMMARY-->',bookingConfirmedSummaryHtml(booking));
+  const ticketsUrl='/booking-confirmation.html?token='+encodeURIComponent(token)+'&tickets=1';
+  const body=template.replace('<!--BOOKING_CONFIRMED_SUMMARY-->',bookingConfirmedSummaryHtml(booking)+`<p><a class="button secondary" href="${htmlEscape(ticketsUrl)}">View admission tickets</a></p>`);
   return new Response(body,{status:asset.status,statusText:asset.statusText,headers});
 }
 
@@ -7530,7 +7541,7 @@ async function regularClassInvitation(request,env){
 async function adminBookings(request, env, ctx) {
   const check=requireAccessAdmin(request,env);if(check.response)return check.response;
   const body=request.method==='GET'?null:await request.json().catch(()=>null);
-  const registerAction=request.method==='PATCH'&&['REGISTER_ATTENDEES_CHECK_IN','REGISTER_ATTENDEE_CHECK_IN','REGISTER_CHECK_IN'].includes(clean(body?.action,40));
+  const registerAction=request.method==='PATCH'&&['REGISTER_ATTENDEES_CHECK_IN','REGISTER_ATTENDEE_CHECK_IN','REGISTER_CHECK_IN','CLASS_QR_CHECK_IN'].includes(clean(body?.action,40));
   // Check-in uses the installed schema and retains the authentication, origin,
   // eligibility and transaction checks below. No DDL belongs on this hot path.
   if(!registerAction)await ensureBookingSchema(env);
@@ -7573,6 +7584,15 @@ async function adminBookings(request, env, ctx) {
   if(!body)return json({error:'Invalid booking action.'},400);
   if(!request.headers.get('Origin')||!sameOriginWrite(request))return json({error:'This HQ request could not be verified.'},403);
   const id=clean(body.id,120),action=clean(body.action,40);
+  if(action==='CLASS_QR_CHECK_IN'){
+    const match=/^BSCLASS:([0-9a-f-]{36})$/i.exec(clean(body.qr,100)),classId=clean(body.class_id,120);
+    if(!match||!classId)return json({error:'Scan a class ticket with the correct class register open.'},400);
+    const ticket=await env.BOOKINGS_DB.prepare(`SELECT 1 FROM booking_attendees a JOIN bookings b ON b.id=a.booking_id WHERE a.id=? AND a.class_id=? AND b.class_id=a.class_id AND b.status='PAID' AND a.attendance_status='EXPECTED' AND a.place_number<=b.quantity`).bind(match[1],classId).first();
+    if(!ticket)return json({error:'Ticket is invalid, cancelled, already checked in or for another class.'},409);
+    const result=await checkInBookingAttendee(env,{attendeeId:match[1],actor:check.state.email,classId,operationId:crypto.randomUUID(),reason:'Class ticket QR scan'});
+    if(result.error||result.idempotent)return json({error:result.error||'Ticket has already been checked in.'},result.status||409);
+    return json({ok:true});
+  }
 
   if(action==='PROMOTE_SUNDAY_WAITING')return promoteSundayWaiting(request,env,check.state.email,body);
   if(action==='RETRY_REGULAR_WAITING')return dispatchRegularInvitation(request,env,id);
