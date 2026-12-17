@@ -40,6 +40,12 @@ try{
         return route.fulfill({json:{bookings:[],stats:{},waiting:[{id:'fixture-waiter',customer_name:'Synthetic Friday Dancer',class_title:'Friday class — isolated test',starts_at:'2027-05-07T18:30:00Z',status:'OFFERED',retry_offer_id:retried?null:'fixture-offer'}]}});
       }
       if(url.pathname==='/ranch/api/admin/event-waiting-list')return route.fulfill({json:{entries:[],audit:[]}});
+      if(url.pathname==='/ranch/api/admin/special-events')return route.fulfill({json:{
+        event:{id:'synthetic-event',title:'Synthetic special event',status:'DRAFT'},products:[],
+        bookings:['PAID','REFUNDED','CANCELLED','PENDING','FAILED'].map((status,i)=>({
+          id:`synthetic-${i}`,status,reference:`BSE-FIXTURE-${i}`,customer_name:`Fictional Dancer ${i}`,customer_email:`fixture${i}@example.test`,quantity:1,amount_pence:5000,created_at:'2026-12-01T12:00:00Z'
+        }))
+      }});
       if(url.pathname==='/ranch/api/admin/complimentary-admission-campaign')return route.fulfill({json:{campaign:{email_status:'NOT_PREPARED'},summary:{registered_attendees:3,eligible_admissions:3,unique_recipient_emails:2},send_enabled:false}});
       if(url.pathname.startsWith('/ranch/api/'))return route.fulfill({json:{}});
       const request=new Request(url,{method:raw.method(),headers:raw.headers(),body:raw.postData()||undefined});
@@ -162,6 +168,22 @@ try{
     await openView('waiting-lists');
     await page.getByText('Registered attendees',{exact:true}).waitFor();
     await snapshot('hq-complimentary-campaign');
+    await openView('special-events');
+    const orders=page.locator('#specialOrderControls');
+    const visibleOrders=page.locator('#specialOrderList [data-special-booking]:visible');
+    await orders.getByRole('button',{name:'Active orders (1)'}).waitFor();
+    assert.equal(await visibleOrders.count(),1);
+    await orders.getByRole('button',{name:'Cancelled / Refunded (2)'}).click();
+    assert.equal(await visibleOrders.count(),2);
+    await orders.getByRole('searchbox').fill('fixture1@example.test');
+    assert.equal(await visibleOrders.count(),1);
+    assert.match(await visibleOrders.first().innerText(),/BSE-FIXTURE-1/);
+    await orders.scrollIntoViewIfNeeded();
+    await snapshot('hq-orders-archive-search');
+    await orders.getByRole('searchbox').fill('');
+    await orders.getByRole('button',{name:'Pending / Failed (2)'}).click();
+    assert.equal(await visibleOrders.count(),2);
+    await snapshot('hq-orders-pending-failed');
     assert.deepEqual(errors,[]);
     await page.close();
     db.close();

@@ -162,7 +162,7 @@ try{
   assert.match(migration,/public_presentation_approved/);
   assert.match(migration,/payment_integration_verified/);
   assert.match(migration,/production_installation_verified/);
-  assert.match(service,/ORDER BY created_at DESC,id ASC LIMIT 250/,'Special Events bookings must default to newest-created first with a stable id tie-break');
+  assert.match(service,/FROM special_event_bookings WHERE event_id=\? ORDER BY created_at DESC,id ASC/,'Special Events bookings must default to newest-created first with a stable id tie-break');
   assert.match(worker,/ORDER BY b\.created_at DESC,b\.id ASC/,'regular and Sunday booking APIs must default to newest-created first with a stable id tie-break');
   assert.match(ranch,/const bookingSortRows=/,'HQ booking lists must share the stable booking-created sorting helper');
   assert.match(ranch,/timeZone:'Europe\/London'/,'HQ booking timestamps must render in UK local time');
