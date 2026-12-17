@@ -8672,6 +8672,18 @@ export default {
         const result=await auditAllSpecialEventPayments(env,{repair:request.method==='POST'});
         return json({ok:true,mode:request.method==='POST'?'RECOVERY':'READ_ONLY',...result});
       }
+      if(path==='/api/admin/special-event-refund-preview'&&request.method==='GET'){
+        const check=requireAccessAdmin(request,env);if(check.response)return check.response;
+        const reference=clean(url.searchParams.get('reference'),120);
+        const booking=await env.BOOKINGS_DB.prepare(`SELECT b.id,b.reference,b.event_id,b.status,b.payment_provider,b.amount_pence,b.quantity,b.provider_checkout_id,b.provider_transaction_id,e.title,p.name product,p.includes_saturday_evening FROM special_event_bookings b JOIN special_events e ON e.id=b.event_id JOIN special_event_ticket_products p ON p.id=b.product_id WHERE b.reference=?`).bind(reference).first();
+        if(!booking)return json({error:'Booking not found.'},404);
+        const {id,provider_checkout_id,provider_transaction_id,...summary}=booking;
+        const [tickets,days]=await Promise.all([
+          env.BOOKINGS_DB.prepare(`SELECT id,name,ticket_number,status FROM special_event_attendees WHERE booking_id=? ORDER BY ticket_number`).bind(id).all(),
+          env.BOOKINGS_DB.prepare(`SELECT d.label,d.capacity,bd.places FROM special_event_booking_days bd JOIN special_event_days d ON d.id=bd.day_id WHERE bd.booking_id=? ORDER BY d.event_date`).bind(id).all()
+        ]);
+        return json({booking:summary,tickets:tickets.results||[],days:days.results||[],payment_reference_present:Boolean(provider_checkout_id&&provider_transaction_id),refund_amount_verified:false,actions_enabled:false});
+      }
       if (path === '/api/admin/special-event-owner-test-refund' && request.method === 'POST') {
         const check=requireAccessAdmin(request,env);if(check.response)return check.response;
         if(!request.headers.get('Origin')||!sameOriginWrite(request))return json({error:'This HQ request could not be verified.'},403);
