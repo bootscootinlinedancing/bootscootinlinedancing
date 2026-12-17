@@ -392,6 +392,40 @@
     }catch(error){box.innerHTML=lockedPanel('Special Events unavailable',error.message);}
   }
   function wireSpecialEventForms(currentEvent,products,data){
+    const refundSection=$('#specialBookings');
+    if(refundSection){
+      refundSection.querySelector('.special-event-day-grid')?.insertAdjacentHTML('beforeend',`<article><strong>Recorded external refunds</strong><b>${moneyPence(data.reporting?.external_refunds_pence||0)}</b></article>`);
+      refundSection.querySelector('.special-event-day-grid')?.insertAdjacentHTML('afterend','<h4>Record a completed SumUp refund</h4><p>This records a verified full refund and cancels its tickets. It does not send money, email the customer or reopen sales.</p><form id="specialExternalRefund" class="ranch-form-grid"><label>Booking reference<input name="reference" required maxlength="120"></label><button type="submit" class="button secondary compact">Verify completed refund</button><p class="wide" data-refund-status role="status"></p><button type="button" class="button compact" data-record-refund hidden>Record refund &amp; cancel admission</button></form>');
+      const form=$('#specialExternalRefund'),status=form?.querySelector('[data-refund-status]'),record=form?.querySelector('[data-record-refund]');
+      let verifiedReference='', revision=0;
+      form?.addEventListener('input',()=>{revision++;verifiedReference='';record.hidden=true;status.textContent='';});
+      form?.addEventListener('submit',async event=>{
+        event.preventDefault();
+        const reference=form.elements.reference.value.trim().toUpperCase(), attempt=++revision;
+        if(!reference)return;
+        verifiedReference='';record.hidden=true;status.textContent='Checking SumUp…';
+        try{
+          const result=await jsonFetch(`${ADMIN_API_PREFIX}/special-event-refund-preview?reference=${encodeURIComponent(reference)}&verify_provider=1`,{cache:'no-store'});
+          if(attempt!==revision)return;
+          if(!result.full_refund||result.booking?.status!=='PAID'){
+            status.textContent='No completed full refund was verified for an active booking. Nothing was changed.';return;
+          }
+          verifiedReference=reference;record.hidden=false;
+          status.textContent=`${reference}: verified ${moneyPence(result.confirmed_refund_pence)} external refund. Recording it will cancel ${Number(result.booking.quantity)} ticket(s).`;
+        }catch(error){if(attempt===revision)status.textContent=error.message;}
+      });
+      record?.addEventListener('click',async()=>{
+        const reference=verifiedReference;
+        if(!reference||!window.confirm(`Record the verified external refund and cancel admission for ${reference}? No payment or email will be sent.`))return;
+        record.disabled=true;form.elements.reference.disabled=true;
+        try{
+          await jsonFetch(`${ADMIN_API_PREFIX}/special-event-record-external-refund`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({reference,confirmation:`RECORD EXTERNAL REFUND ${reference}`})});
+          await loadSpecialEvents();
+          const refreshed=$('#specialExternalRefund [data-refund-status]');
+          if(refreshed)refreshed.textContent=`${reference}: refund recorded and admission cancelled.`;
+        }catch(error){status.textContent=error.message;record.disabled=false;form.elements.reference.disabled=false;}
+      });
+    }
     const complimentaryForm=$('#specialComplimentaryForm'),complimentaryBox=$('#specialComplimentaryAttendees');
     const attendanceFilters=$('#specialAttendanceFilters'),attendanceRows=$$('#specialAttendanceList .special-attendee-row'),attendanceCount=$('#specialAttendanceCount');
     const ownerPaymentTest=$('#specialOwnerPaymentTest');

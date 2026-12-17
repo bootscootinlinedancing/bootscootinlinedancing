@@ -214,7 +214,10 @@ export async function adminSpecialEvents(request,env,admin,services={}){
         env.BOOKINGS_DB.prepare(`SELECT
           COALESCE(SUM(CASE WHEN b.status='PAID' AND b.payment_provider<>'COMPLIMENTARY' AND p.product_type='ADMISSION' THEN b.quantity ELSE 0 END),0) paid_tickets,
           COALESCE(SUM(CASE WHEN b.status='PAID' AND b.payment_provider='COMPLIMENTARY' AND p.product_type='ADMISSION' THEN b.quantity ELSE 0 END),0) complimentary_tickets,
-          COALESCE(SUM(CASE WHEN b.status='PAID' AND b.payment_provider<>'COMPLIMENTARY' THEN b.amount_pence ELSE 0 END),0) paid_revenue_pence
+          COALESCE(SUM(CASE WHEN b.status='PAID' AND b.payment_provider<>'COMPLIMENTARY' THEN b.amount_pence ELSE 0 END),0) paid_revenue_pence,
+          COALESCE(SUM(CASE WHEN b.status='REFUNDED' AND EXISTS(SELECT 1 FROM special_event_activity a
+            WHERE a.target_id=b.id AND a.action='EXTERNAL_FULL_REFUND_RECORDED' AND a.target_type='BOOKING')
+            THEN b.amount_pence ELSE 0 END),0) external_refunds_pence
           FROM special_event_bookings b JOIN special_event_ticket_products p ON p.id=b.product_id WHERE b.event_id=?`).bind(eventId).first(),
         env.BOOKINGS_DB.prepare(`SELECT c.id FROM special_event_access_credentials c JOIN special_event_ticket_products p ON p.id=c.product_id WHERE c.event_id=? AND p.code='LOYALTY_WEEKEND' AND c.active=1 LIMIT 1`).bind(eventId).first()
       ]);
@@ -1068,4 +1071,33 @@ export function specialEventRefundEvidence(booking, transaction) {
     full_refund: confirmed === gross,
     transaction_code: typeof transaction.transaction_code === 'string' ? transaction.transaction_code : null
   };
+}
+
+// No provider write, email, physical deletion, or public inventory activation.
+export async function recordVerifiedSpecialEventFullRefund(db, booking, evidence, actor) {
+  const amount = Number(booking.amount_pence);
+  if (booking.payment_provider !== 'SUMUP' || !booking.provider_transaction_id ||
+      !evidence.refund_amount_verified || !evidence.full_refund ||
+      !Number.isSafeInteger(amount) || amount <= 0 || evidence.confirmed_refund_pence !== amount)
+    return { ok:false, reason:'FULL_REFUND_NOT_VERIFIED' };
+  const key = `external-full-refund:${booking.id}`;
+  const operation = crypto.randomUUID();
+  const results = await db.batch([
+    db.prepare(`INSERT INTO special_event_activity(id,event_id,action,target_type,target_id,actor,reason,metadata_json,idempotency_key)
+      SELECT ?,event_id,'EXTERNAL_FULL_REFUND_RECORDED','BOOKING',id,?,
+      'Full refund verified with SumUp; no new refund issued.',?,? FROM special_event_bookings
+      WHERE id=? AND status='PAID' AND payment_provider='SUMUP' AND provider_transaction_id=? AND amount_pence=?
+      ON CONFLICT(idempotency_key) DO NOTHING`).bind(operation,actor,JSON.stringify({amount_pence:amount,currency:'GBP',transaction_code:evidence.transaction_code}),key,booking.id,booking.provider_transaction_id,amount),
+    db.prepare(`UPDATE special_event_bookings SET status='REFUNDED',cancelled_at=CURRENT_TIMESTAMP,cancelled_by=?,
+      cancellation_reason='Full refund verified with SumUp',updated_at=CURRENT_TIMESTAMP
+      WHERE id=? AND EXISTS(SELECT 1 FROM special_event_activity WHERE id=?)`).bind(actor,booking.id,operation),
+    db.prepare(`UPDATE special_event_attendees SET status='CANCELLED'
+      WHERE booking_id=? AND status='ACTIVE' AND EXISTS(SELECT 1 FROM special_event_activity WHERE id=?)`).bind(booking.id,operation),
+    db.prepare(`UPDATE special_event_competition_entries SET status='WITHDRAWN'
+      WHERE booking_id=? AND status<>'WITHDRAWN' AND EXISTS(SELECT 1 FROM special_event_activity WHERE id=?)`).bind(booking.id,operation)
+  ]);
+  if (Number(results[0].meta?.changes)) return {ok:true,already_recorded:false,refunded_pence:amount};
+  const previous = await db.prepare(`SELECT 1 FROM special_event_activity a JOIN special_event_bookings b ON b.id=a.target_id
+    WHERE a.idempotency_key=? AND b.id=? AND b.status='REFUNDED'`).bind(key,booking.id).first();
+  return previous ? {ok:true,already_recorded:true,refunded_pence:amount} : {ok:false,reason:'BOOKING_NO_LONGER_ELIGIBLE'};
 }

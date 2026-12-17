@@ -1,5 +1,5 @@
 import {fulfilVerifiedPayment,runBoundedReconciliation,reconciliationWarnings,reconciliationEnabled,paymentFulfilmentFence,paymentFulfilmentCommit,recoverWaitlistCheckout,recoverComplimentaryCheckout} from './payment-reconciliation.js';
-import {specialEventRefundEvidence,adminSpecialEvents,publicSpecialEvents,createSpecialEventReservation,applySpecialEventCheckoutState,verifySpecialEventCheckout,processSpecialEventConfirmations,sendSpecialEventConfirmationDeliveryTest,specialEventDocumentUpload,specialEventDocumentDownload,specialEventArtworkUpload,specialEventArtwork,specialEventMediaUpload,specialEventMedia,specialEventMediaMultipartStart,specialEventMediaMultipartPart,specialEventMediaMultipartComplete} from './special-events.js';
+import {recordVerifiedSpecialEventFullRefund,specialEventRefundEvidence,adminSpecialEvents,publicSpecialEvents,createSpecialEventReservation,applySpecialEventCheckoutState,verifySpecialEventCheckout,processSpecialEventConfirmations,sendSpecialEventConfirmationDeliveryTest,specialEventDocumentUpload,specialEventDocumentDownload,specialEventArtworkUpload,specialEventArtwork,specialEventMediaUpload,specialEventMedia,specialEventMediaMultipartStart,specialEventMediaMultipartPart,specialEventMediaMultipartComplete} from './special-events.js';
 import {publicEventWaitlist,publicEventWaitlistOffer,adminEventWaitlist,expireEventWaitlistOffers} from './event-waiting-list-api.js';
 
 const INDEX_KEY = '__system/media-index.json';
@@ -8671,6 +8671,28 @@ export default {
         }
         const result=await auditAllSpecialEventPayments(env,{repair:request.method==='POST'});
         return json({ok:true,mode:request.method==='POST'?'RECOVERY':'READ_ONLY',...result});
+      }
+      if(path==='/api/admin/special-event-record-external-refund'&&request.method==='POST'){
+        const check=requireAccessAdmin(request,env);if(check.response)return check.response;
+        if(!request.headers.get('Origin')||!sameOriginWrite(request))return json({error:'This HQ request could not be verified.'},403);
+        const body=await request.json().catch(()=>null),reference=clean(body?.reference,120);
+        if(!reference||body.confirmation!==`RECORD EXTERNAL REFUND ${reference}`)
+          return json({error:'The booking-specific confirmation is required.'},400);
+        const booking=await env.BOOKINGS_DB.prepare(`SELECT id,status,amount_pence,payment_provider,provider_transaction_id
+          FROM special_event_bookings WHERE reference=?`).bind(reference).first();
+        if(!booking)return json({error:'Booking not found.'},404);
+        if(booking.payment_provider!=='SUMUP'||!looksLikeSumUpTransactionId(booking.provider_transaction_id)||!specialEventSumUpConfigured(env))
+          return json({error:'SumUp verification is unavailable. Nothing was recorded.'},409);
+        let evidence;
+        try{
+          const merchant=encodeURIComponent(String(env.SUMUP_MERCHANT_CODE).trim());
+          const query=new URLSearchParams({id:booking.provider_transaction_id});
+          const provider=await specialEventSumUpFetch(env,`/v2.1/merchants/${merchant}/transactions?${query}`,{method:'GET'});
+          if(provider.ok)evidence=specialEventRefundEvidence(booking,await provider.json());
+        }catch{/* Fail closed on an unavailable provider. */}
+        if(!evidence?.full_refund)return json({error:'A completed full refund could not be verified. Nothing was recorded.',code:evidence?.reason||'FULL_REFUND_NOT_VERIFIED'},409);
+        const result=await recordVerifiedSpecialEventFullRefund(env.BOOKINGS_DB,booking,evidence,check.state.email);
+        return json(result,result.ok?200:409);
       }
       if(path==='/api/admin/special-event-refund-preview'&&request.method==='GET'){
         const check=requireAccessAdmin(request,env);if(check.response)return check.response;
