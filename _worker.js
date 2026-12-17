@@ -1,5 +1,5 @@
 import {fulfilVerifiedPayment,runBoundedReconciliation,reconciliationWarnings,reconciliationEnabled,paymentFulfilmentFence,paymentFulfilmentCommit,recoverWaitlistCheckout,recoverComplimentaryCheckout} from './payment-reconciliation.js';
-import {adminSpecialEvents,publicSpecialEvents,createSpecialEventReservation,applySpecialEventCheckoutState,verifySpecialEventCheckout,processSpecialEventConfirmations,sendSpecialEventConfirmationDeliveryTest,specialEventDocumentUpload,specialEventDocumentDownload,specialEventArtworkUpload,specialEventArtwork,specialEventMediaUpload,specialEventMedia,specialEventMediaMultipartStart,specialEventMediaMultipartPart,specialEventMediaMultipartComplete} from './special-events.js';
+import {specialEventRefundEvidence,adminSpecialEvents,publicSpecialEvents,createSpecialEventReservation,applySpecialEventCheckoutState,verifySpecialEventCheckout,processSpecialEventConfirmations,sendSpecialEventConfirmationDeliveryTest,specialEventDocumentUpload,specialEventDocumentDownload,specialEventArtworkUpload,specialEventArtwork,specialEventMediaUpload,specialEventMedia,specialEventMediaMultipartStart,specialEventMediaMultipartPart,specialEventMediaMultipartComplete} from './special-events.js';
 import {publicEventWaitlist,publicEventWaitlistOffer,adminEventWaitlist,expireEventWaitlistOffers} from './event-waiting-list-api.js';
 
 const INDEX_KEY = '__system/media-index.json';
@@ -8682,7 +8682,19 @@ export default {
           env.BOOKINGS_DB.prepare(`SELECT id,name,ticket_number,status FROM special_event_attendees WHERE booking_id=? ORDER BY ticket_number`).bind(id).all(),
           env.BOOKINGS_DB.prepare(`SELECT d.label,d.capacity,bd.places FROM special_event_booking_days bd JOIN special_event_days d ON d.id=bd.day_id WHERE bd.booking_id=? ORDER BY d.event_date`).bind(id).all()
         ]);
-        return json({booking:summary,tickets:tickets.results||[],days:days.results||[],payment_reference_present:Boolean(provider_checkout_id&&provider_transaction_id),refund_amount_verified:false,actions_enabled:false});
+        let evidence={refund_amount_verified:false,reason:'PROVIDER_LOOKUP_NOT_REQUESTED'};
+        if(url.searchParams.get('verify_provider')==='1'){
+          evidence={refund_amount_verified:false,reason:'PROVIDER_VERIFICATION_UNAVAILABLE'};
+          if(booking.payment_provider==='SUMUP'&&looksLikeSumUpTransactionId(provider_transaction_id)&&specialEventSumUpConfigured(env)){
+            try{
+              const merchant=encodeURIComponent(String(env.SUMUP_MERCHANT_CODE).trim());
+              const query=new URLSearchParams({id:provider_transaction_id});
+              const response=await specialEventSumUpFetch(env,`/v2.1/merchants/${merchant}/transactions?${query}`,{method:'GET'});
+              evidence=response.ok?specialEventRefundEvidence(booking,await response.json()):{refund_amount_verified:false,reason:'PROVIDER_LOOKUP_FAILED',provider_http_status:response.status};
+            }catch{/* Leave verification unavailable; never return provider payload or attempt a write. */}
+          }
+        }
+        return json({booking:summary,tickets:tickets.results||[],days:days.results||[],payment_reference_present:Boolean(provider_checkout_id&&provider_transaction_id),...evidence,actions_enabled:false});
       }
       if (path === '/api/admin/special-event-owner-test-refund' && request.method === 'POST') {
         const check=requireAccessAdmin(request,env);if(check.response)return check.response;

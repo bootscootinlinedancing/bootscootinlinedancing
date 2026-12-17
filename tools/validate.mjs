@@ -63,6 +63,7 @@ const standaloneTests=[
   'pr41-owner-corrections-regression.mjs',
   'special-events-e2e.mjs',
   'special-events-regression.mjs',
+  'special-event-refund-evidence.mjs',
   'sunday-sessions-regression.mjs',
   'welcome-offer-regression.mjs',
   'fast-checkin-ui-regression.mjs',

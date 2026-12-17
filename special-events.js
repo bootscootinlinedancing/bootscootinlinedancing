@@ -1031,3 +1031,41 @@ export async function checkInSpecialEventAttendee(env,{eventId,attendeeId,dayId,
   if(!after||Boolean(after.attended_at)!==attended)return {error:'Eligibility changed. Check-in was not applied.'};
   return {ok:true,idempotent:!Number(result[0]?.meta?.changes),attendee_id:attendeeId,day_id:dayId,attended_at:after.attended_at};
 }
+
+// Read-only provider evidence; never infer a full refund from the overall status alone.
+function pence(amount) {
+  if (!/^[0-9]+(?:\.[0-9]{1,2})?$/.test(String(amount))) return null;
+  const value = Math.round(Number(amount) * 100);
+  return Number.isSafeInteger(value) ? value : null;
+}
+
+export function specialEventRefundEvidence(booking, transaction) {
+  const unverified = reason => ({ refund_amount_verified: false, reason });
+  if (!booking.provider_transaction_id || transaction?.id !== booking.provider_transaction_id)
+    return unverified('TRANSACTION_ID_MISMATCH');
+  const gross = pence(transaction.amount);
+  if (transaction.currency !== 'GBP' || !gross || gross !== Number(booking.amount_pence))
+    return unverified('AMOUNT_OR_CURRENCY_MISMATCH');
+  // These are alternative representations of the same events. Never add them together.
+  const events = transaction.transaction_events?.length ? transaction.transaction_events : transaction.events;
+  if (!Array.isArray(events)) return unverified('REFUND_EVENTS_UNAVAILABLE');
+  const ids = new Set();
+  let confirmed = 0;
+  for (const event of events) {
+    if ((event.event_type ?? event.type) !== 'REFUND') continue;
+    if (!event.id || ids.has(String(event.id))) return unverified('AMBIGUOUS_REFUND_HISTORY');
+    ids.add(String(event.id));
+    if (event.status === 'FAILED') continue;
+    if (!['REFUNDED','SUCCESSFUL'].includes(event.status)) return unverified('REFUND_NOT_FINAL');
+    const amount = pence(event.amount);
+    if (!amount || confirmed + amount > gross) return unverified('INVALID_REFUND_TOTAL');
+    confirmed += amount;
+  }
+  if (!confirmed) return unverified('NO_CONFIRMED_REFUND');
+  return {
+    refund_amount_verified: true,
+    confirmed_refund_pence: confirmed,
+    full_refund: confirmed === gross,
+    transaction_code: typeof transaction.transaction_code === 'string' ? transaction.transaction_code : null
+  };
+}
