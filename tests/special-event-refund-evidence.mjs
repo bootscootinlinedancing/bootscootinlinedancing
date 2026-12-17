@@ -70,3 +70,28 @@ assert.equal(sql.prepare('SELECT qr_token FROM special_event_attendees WHERE boo
 assert.equal(sql.prepare('SELECT status FROM special_event_competition_entries').get().status,'WITHDRAWN');
 assert.equal(sql.prepare('SELECT count(*) count FROM special_event_activity').get().count,1);
 console.log('External refund recorder: guarded writes, rollback, idempotency, and admission cancellation passed.');
+
+import {readFileSync} from 'node:fs';
+import {runInNewContext} from 'node:vm';
+const ui=readFileSync(new URL('../ranch.js',import.meta.url),'utf8');
+const orders=['PAID','REFUNDED','CANCELLED','FAILED','PENDING'].map((status,i)=>({id:String(i),status}));
+const rows=orders.map(order=>({dataset:{specialBooking:order.id},style:{},textContent:'Fixture '+order.id}));
+const control=group=>({dataset:{orderGroup:group},classList:{toggle(){}},setAttribute(){},addEventListener(event,fn){this[event]=fn;}});
+const buttons=['active','archive','other'].map(control);
+const search=Object.assign(control(),{value:''}),message={};
+const root={querySelectorAll:()=>buttons,querySelector:key=>key==='input'?search:message};
+const scope={orders,state:{},$:()=>root,$$:()=>rows};
+runInNewContext(ui.slice(ui.indexOf('  function specialOrderGroup('),ui.indexOf('  async function loadSpecialEvents('))+'\nmountSpecialOrders(orders);',scope);
+const visible=()=>rows.filter(row=>!row.hidden).map(row=>row.dataset.specialBooking);
+assert.deepEqual(visible(),['0']);
+buttons[1].click();
+assert.deepEqual(visible(),['1','2']);
+search.value='fixture 1';
+search.input();
+assert.deepEqual(visible(),['1']);
+search.value='';
+buttons[2].click();
+assert.deepEqual(visible(),['3','4']);
+for(const order of orders)assert.equal(scope.activeSpecialAttendee({status:'ACTIVE',booking_status:order.status}),order.status==='PAID');
+assert.equal(scope.activeSpecialAttendee({status:'CANCELLED',booking_status:'PAID'}),false);
+console.log('PASS special event order filters, search and active register eligibility');
