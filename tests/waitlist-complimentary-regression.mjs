@@ -222,6 +222,13 @@ assert.equal(new Set([...buyer.codes,...guest.codes]).size,3);
 assert(buyer.codes.every(code=>buyer.preview_html.includes(code)&&!guest.preview_html.includes(code)));
 assert(!buyer.preview_html.includes(guest.codes[0]));
 assert(buyer.preview_html.includes('Sam Test'));
+for(const preview of [buyer.preview_html,guest.preview_html]){
+  assert.match(preview,/home now and recovering/);
+  assert.doesNotMatch(preview,/still in hospital|doctors/);
+  assert.match(preview,/1 January to 31 December 2027 inclusive/);
+  assert.match(preview,/at least 24 hours before class/);
+  assert.match(preview,/https:\/\/bootscootinlinedancing\.co\.uk\/bookings\.html/);
+}
 const reservation={name:'Alex Test',email:buyer.email,classId:'new-friday',quantity:1,terms_accepted:true,promo_code:buyer.codes[0],ticket_product_code:'CLASS_SOCIAL'};
 const RealDate=Date;
 globalThis.Date=class extends RealDate{

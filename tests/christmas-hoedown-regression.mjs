@@ -45,7 +45,7 @@ const malformed={...klass,price_pence:600,social_only_enabled:1,social_only_pric
 assert.equal(db.prepare('PRAGMA foreign_key_check').all().length,0);
 db.exec(readFileSync(new URL('../migrations/0044_waitlists_and_complimentary_campaigns.sql',import.meta.url),'utf8'));
 db.exec(`
-INSERT INTO classes(id,title,venue,location,starts_at,ends_at,price_pence,capacity,status) VALUES('synthetic-free-class','Synthetic 2027 Class','Local venue','Local address','2027-12-30T19:00:00Z','2027-12-30T21:00:00Z',800,10,'open');
+INSERT INTO classes(id,title,venue,location,starts_at,ends_at,price_pence,capacity,status) VALUES('synthetic-free-class','Synthetic 2027 Class','Local venue','Local address','2027-12-24T19:00:00Z','2027-12-24T21:00:00Z',800,10,'open');
 INSERT INTO promotions(id,name,code_prefix,discount_type,discount_value,uses_per_customer,personal_only,active) VALUES('synthetic-complimentary','Synthetic admission','THANKYOU','FIXED',0,1,1,1);
 INSERT INTO complimentary_admission_campaigns(id,promotion_id,name,valid_from,valid_until,email_subject,created_by) VALUES('synthetic-campaign','synthetic-complimentary','Synthetic campaign','2027-01-01','2027-12-31','Synthetic only','test');
 INSERT INTO promotion_codes(id,promotion_id,code,customer_email,issued_reason,active) VALUES('synthetic-code','synthetic-complimentary','THANKYOU-SYNTHETIC','complimentary@example.test','COMPLIMENTARY_CLASS',1);
@@ -165,7 +165,7 @@ for(const [offset,band,restored] of [[48,'FULL_REFUND',true],[25,'CLASS_CREDIT',
   const booked=await request('/api/class-reservations',{...freeBody,email,promo_code:key});
   assert.equal(booked.status,201,await booked.clone().text());
   const receipt=await booked.json(),RealDate=Date;
-  const now=Date.parse('2027-12-30T19:00:00Z')-Math.round(offset*3600000);
+  const now=Date.parse('2027-12-24T19:00:00Z')-Math.round(offset*3600000);
   globalThis.Date=class extends RealDate{static now(){return now}constructor(...args){super(...(args.length?args:[now]))}};
   try{
     const response=await request('/api/booking-cancel',{token:receipt.secure_token});

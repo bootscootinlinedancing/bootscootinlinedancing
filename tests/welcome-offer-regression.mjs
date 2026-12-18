@@ -55,8 +55,8 @@ INSERT INTO complimentary_admission_campaigns VALUES('campaign','gift','2027-01-
 INSERT INTO promotion_codes(id,promotion_id,code,customer_email,issued_reason,max_uses,active) VALUES
 ('gift1','gift','GIFT-ONE','group@example.test','COMPLIMENTARY_CLASS',1,1),
 ('gift2','gift','GIFT-TWO','group@example.test','COMPLIMENTARY_CLASS',1,1);`);
-const gift={email:'group@example.test',classId:'regular',classStartsAt:'2027-08-01T18:00:00Z',ticketProductCode:'CLASS_SOCIAL',subtotal:1600,unitPrice:800};
-for(const patch of [{classStartsAt:'2026-12-31T19:00:00Z'},{classStartsAt:'2028-01-01T00:00:00Z'},{classStartsAt:'invalid'},{ticketProductCode:'SOCIAL_ONLY'},{anniversary:true},{classId:'christmas-hoedown-2026-12-18-low-places'}]){
+const gift={email:'group@example.test',classId:'regular',classStartsAt:'2027-08-06T18:00:00Z',ticketProductCode:'CLASS_SOCIAL',subtotal:1600,unitPrice:800};
+for(const patch of [{classStartsAt:'2026-12-31T19:00:00Z'},{classStartsAt:'2028-01-01T00:00:00Z'},{classStartsAt:'2027-08-01T18:00:00Z'},{classStartsAt:'2027-08-06T23:30:00Z'},{classStartsAt:'invalid'},{ticketProductCode:'SOCIAL_ONLY'},{anniversary:true},{classId:'christmas-hoedown-2026-12-18-low-places'}]){
   assert.equal((await mod.validatePromotion(env,{...gift,...patch,code:'GIFT-ONE'})).valid,false);
 }
 const first=await mod.validatePromotion(env,{...gift,code:'GIFT-ONE'});
