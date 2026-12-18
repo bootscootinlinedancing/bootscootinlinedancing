@@ -207,9 +207,9 @@ INSERT INTO booking_attendees(id,booking_id,class_id,role,place_number,snapshot_
 ('guest1','group1','${sourceClass}','GUEST',2,'Sam Test',NULL),
 ('guest2','group1','${sourceClass}','GUEST',3,'Chris Test','chris@example.test');
 `);
-const call=async(path,body)=>app.fetch(new Request(origin+'/api/'+path,{
+const call=async(path,body,overrides={})=>app.fetch(new Request(origin+'/api/'+path,{
   method:body?'POST':'GET',headers:{origin,'Cf-Access-Authenticated-User-Email':hq.ADMIN_EMAIL,'Content-Type':'application/json'},body:JSON.stringify(body)
-}),{...hq,RESEND_API_KEY:''},{waitUntil(){}});
+}),{...hq,RESEND_API_KEY:'',...overrides},{waitUntil(){}});
 const campaignPath='admin/complimentary-admission-campaign';
 const campaign=await (await call(campaignPath,{action:'PREPARE',confirmation:'PREPARE 11 DECEMBER COMPLIMENTARY CAMPAIGN — DO NOT SEND'})).json();
 assert.equal(campaign.send_enabled,false,JSON.stringify(campaign.error));
@@ -222,6 +222,36 @@ assert.equal(new Set([...buyer.codes,...guest.codes]).size,3);
 assert(buyer.codes.every(code=>buyer.preview_html.includes(code)&&!guest.preview_html.includes(code)));
 assert(!buyer.preview_html.includes(guest.codes[0]));
 assert(buyer.preview_html.includes('Sam Test'));
+db.exec(readFileSync(new URL('../migrations/0046_complimentary_email_outbox.sql',import.meta.url),'utf8'));
+const approval={action:'DISPATCH',confirmation:'APPROVE AND SEND 11 DECEMBER COMPLIMENTARY CAMPAIGN',entitlement_count:3,recipient_count:2};
+assert.equal((await call(campaignPath,approval)).status,409);
+assert.equal(db.prepare('SELECT COUNT(*) n FROM complimentary_email_outbox').get().n,0);
+db.exec('SAVEPOINT delivery_fixture');
+const savedFetch=globalThis.fetch, deliveries=[];
+try{
+  globalThis.fetch=async(url,options)=>{
+    assert.equal(url,'https://api.resend.com/emails');
+    const payload=JSON.parse(options.body);
+    deliveries.push(payload);
+    assert(options.headers['Idempotency-Key']);
+    return Response.json({id:'synthetic-provider-'+deliveries.length});
+  };
+  const enabled={COMPLIMENTARY_CAMPAIGN_SEND_ENABLED:'true',RESEND_API_KEY:'synthetic-key',EMAIL_FROM:'Boot Scootin <test@example.test>'};
+  assert.equal((await call(campaignPath,{...approval,recipient_count:99},enabled)).status,409);
+  const sent=await (await call(campaignPath,approval,enabled)).json();
+  assert.equal(sent.ok,true,JSON.stringify(sent));
+  assert.equal(deliveries.length,2);
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM complimentary_email_outbox WHERE state='ACCEPTED'").get().n,2);
+  for(const row of deliveries){
+    const own=row.to[0]===buyer.email?buyer:guest,other=row.to[0]===buyer.email?guest:buyer;
+    assert(own.codes.every(code=>row.html.includes(code)));
+    assert(other.codes.every(code=>!row.html.includes(code)));
+  }
+  await call(campaignPath,approval,enabled);
+  assert.equal(deliveries.length,2);
+}finally{
+  globalThis.fetch=savedFetch;db.exec('ROLLBACK TO delivery_fixture; RELEASE delivery_fixture');
+}
 for(const preview of [buyer.preview_html,guest.preview_html]){
   assert.match(preview,/home now and recovering/);
   assert.doesNotMatch(preview,/still in hospital|doctors/);

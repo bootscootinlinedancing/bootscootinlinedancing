@@ -8309,6 +8309,52 @@ export function complimentaryEmailPreview({name='there',codes=[],attendeeNames=[
   return `<!doctype html><html><body style="margin:0;background:#100707;font-family:Arial,sans-serif"><table role="presentation" width="100%" style="padding:24px"><tr><td align="center"><table role="presentation" width="100%" style="max-width:640px;background:#fff8e9;border:2px solid #d51f2b"><tr><td style="padding:28px;color:#2a1512"><p style="color:#b31320;font-weight:bold;letter-spacing:.12em">BOOT SCOOTIN’ LINE DANCING</p>${body}</td></tr></table></td></tr></table></body></html>`;
 }
 function complimentaryRecipientEmail(row){return [row.attendee_email,row.customer_email].map(value=>String(value||'').trim().toLowerCase()).find(emailOk)||'';}
+async function dispatchComplimentaryCampaign(env,body,actor){
+  if(String(env.COMPLIMENTARY_CAMPAIGN_SEND_ENABLED||'')!=='true')return json({error:'Complimentary campaign delivery is disabled.'},409);
+  if(body.confirmation!=='APPROVE AND SEND 11 DECEMBER COMPLIMENTARY CAMPAIGN')return json({error:'Explicit campaign approval required.'},400);
+  const db=env.BOOKINGS_DB, campaign=await db.prepare('SELECT * FROM complimentary_admission_campaigns WHERE id=?').bind(COMPLIMENTARY_CAMPAIGN_ID).first();
+  if(!campaign||!['PREVIEW_ONLY','SENDING','APPROVED'].includes(campaign.email_status))return json({error:'Campaign is unavailable for sending.'},409);
+  const items=(await db.prepare(`SELECT e.id,e.recipient_name,e.recipient_email,pc.code,b.customer_name purchaser_name,b.customer_email purchaser_email
+    FROM complimentary_admission_entitlements e JOIN promotion_codes pc ON pc.id=e.promotion_code_id
+    LEFT JOIN bookings b ON b.id=e.source_booking_id WHERE e.campaign_id=? AND e.status IN ('ISSUED','EMAILED')
+    ORDER BY e.recipient_email,e.created_at,e.id`).bind(COMPLIMENTARY_CAMPAIGN_ID).all()).results||[];
+  const groups=new Map();
+  for(const item of items){
+    const group=groups.get(item.recipient_email)||{name:item.purchaser_email?.trim().toLowerCase()===item.recipient_email?item.purchaser_name:item.recipient_name,codes:[],attendeeNames:[],ids:[]};
+    group.codes.push(item.code);group.attendeeNames.push(item.recipient_name);group.ids.push(item.id);groups.set(item.recipient_email,group);
+  }
+  if(!items.length||Number(body.entitlement_count)!==items.length||Number(body.recipient_count)!==groups.size)return json({error:'The current recipient totals must be reviewed before approval.'},409);
+  if(campaign.email_status==='PREVIEW_ONLY'){
+    await db.batch([
+      ...[...groups].map(([email,group])=>db.prepare(`INSERT OR IGNORE INTO complimentary_email_outbox(campaign_id,recipient_email,recipient_name,entitlement_ids_json,subject,html) VALUES(?,?,?,?,?,?)`).bind(campaign.id,email,group.name,JSON.stringify(group.ids),campaign.email_subject,complimentaryEmailPreview(group))),
+      db.prepare("UPDATE complimentary_admission_campaigns SET email_status='SENDING' WHERE id=? AND email_status='PREVIEW_ONLY'").bind(campaign.id),
+      db.prepare(`INSERT INTO complimentary_admission_audit(id,campaign_id,action,actor,reason) SELECT ?,?,'EMAIL_APPROVED',?,'Administrator approved reviewed recipient totals.' WHERE changes()=1`).bind(crypto.randomUUID(),campaign.id,actor)
+    ]);
+  }
+  const jobs=(await db.prepare(`SELECT * FROM complimentary_email_outbox WHERE campaign_id=? AND state='READY' ORDER BY recipient_email LIMIT 20`).bind(campaign.id).all()).results||[];
+  for(const job of jobs){
+    const claimed=await db.prepare(`UPDATE complimentary_email_outbox SET state='SENDING',attempted_at=CURRENT_TIMESTAMP WHERE campaign_id=? AND recipient_email=? AND state='READY'`).bind(campaign.id,job.recipient_email).run();
+    if(!Number(claimed.meta?.changes))continue;
+    try{
+      const ids=JSON.parse(job.entitlement_ids_json);
+      const valid=(await db.prepare(`SELECT COUNT(*) n FROM complimentary_admission_entitlements WHERE campaign_id=? AND recipient_email=? AND status='ISSUED' AND id IN (${ids.map(()=>'?').join(',')})`).bind(campaign.id,job.recipient_email,...ids).first()).n;
+      if(Number(valid)!==ids.length)throw new Error('Entitlements changed after approval.');
+      const digest=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(job.recipient_email))),b=>b.toString(16).padStart(2,'0')).join('');
+      const sent=await sendTransactionalEmail(env,job.recipient_email,job.subject,job.html,'Your personal Boot Scootin’ complimentary admission details are included in this email.','general',{idempotencyKey:`complimentary:${campaign.id}:${digest}`});
+      if(!sent.id)throw new Error('Provider acceptance unavailable.');
+      await db.batch([
+        db.prepare(`UPDATE complimentary_email_outbox SET state='ACCEPTED',provider_id=?,accepted_at=CURRENT_TIMESTAMP WHERE campaign_id=? AND recipient_email=? AND state='SENDING'`).bind(sent.id,campaign.id,job.recipient_email),
+        ...ids.map(id=>db.prepare("UPDATE complimentary_admission_entitlements SET status='EMAILED',emailed_at=CURRENT_TIMESTAMP WHERE id=? AND status='ISSUED'").bind(id))
+      ]);
+    }catch{
+      // A lost response is ambiguous. Never automatically resend it.
+      await db.prepare(`UPDATE complimentary_email_outbox SET state='REVIEW' WHERE campaign_id=? AND recipient_email=? AND state='SENDING'`).bind(campaign.id,job.recipient_email).run();
+    }
+  }
+  const counts=(await db.prepare('SELECT state,COUNT(*) count FROM complimentary_email_outbox WHERE campaign_id=? GROUP BY state').bind(campaign.id).all()).results||[];
+  if(counts.length===1&&counts[0].state==='ACCEPTED')await db.prepare("UPDATE complimentary_admission_campaigns SET email_status='SENT' WHERE id=? AND email_status='SENDING'").bind(campaign.id).run();
+  return json({ok:true,delivery_counts:counts});
+}
 async function adminComplimentaryCampaign(request,env){
   const check=requireAccessAdmin(request,env);if(check.response)return check.response;
   const actor=check.state.email||'hq';
@@ -8328,9 +8374,10 @@ async function adminComplimentaryCampaign(request,env){
   if(request.method==='POST'){
     if(!request.headers.get('Origin')||!sameOriginWrite(request))return json({error:'This HQ request could not be verified.'},403);
     const body=await request.json().catch(()=>null);
+    if(body?.action==='DISPATCH')return dispatchComplimentaryCampaign(env,body,actor);
     if(body?.action==='REVOKE'){
       const entitlementId=clean(body.entitlement_id,120),reason=clean(body.reason,500);if(!entitlementId||!reason)return json({error:'Choose an entitlement and enter an audit reason.'},400);
-      const results=await env.BOOKINGS_DB.batch([env.BOOKINGS_DB.prepare(`UPDATE complimentary_admission_entitlements SET status='REVOKED' WHERE id=? AND campaign_id=? AND status IN ('ISSUED','EMAILED') AND EXISTS(SELECT 1 FROM promotion_codes pc WHERE pc.id=promotion_code_id AND pc.active=1)`).bind(entitlementId,COMPLIMENTARY_CAMPAIGN_ID),env.BOOKINGS_DB.prepare(`INSERT INTO complimentary_admission_audit(id,campaign_id,entitlement_id,action,actor,reason) SELECT ?,?,?,'REVOKED',?,? WHERE changes()=1`).bind(crypto.randomUUID(),COMPLIMENTARY_CAMPAIGN_ID,entitlementId,actor,reason),env.BOOKINGS_DB.prepare(`UPDATE promotion_codes SET active=0 WHERE id=(SELECT promotion_code_id FROM complimentary_admission_entitlements WHERE id=? AND campaign_id=? AND status='REVOKED') AND active=1`).bind(entitlementId,COMPLIMENTARY_CAMPAIGN_ID)]);
+      const results=await env.BOOKINGS_DB.batch([env.BOOKINGS_DB.prepare(`UPDATE complimentary_admission_entitlements SET status='REVOKED' WHERE id=? AND campaign_id=? AND status IN ('ISSUED','EMAILED') AND EXISTS(SELECT 1 FROM promotion_codes pc WHERE pc.id=promotion_code_id AND pc.active=1) AND NOT EXISTS(SELECT 1 FROM complimentary_admission_campaigns c WHERE c.id=campaign_id AND c.email_status='SENDING')`).bind(entitlementId,COMPLIMENTARY_CAMPAIGN_ID),env.BOOKINGS_DB.prepare(`INSERT INTO complimentary_admission_audit(id,campaign_id,entitlement_id,action,actor,reason) SELECT ?,?,?,'REVOKED',?,? WHERE changes()=1`).bind(crypto.randomUUID(),COMPLIMENTARY_CAMPAIGN_ID,entitlementId,actor,reason),env.BOOKINGS_DB.prepare(`UPDATE promotion_codes SET active=0 WHERE id=(SELECT promotion_code_id FROM complimentary_admission_entitlements WHERE id=? AND campaign_id=? AND status='REVOKED') AND active=1`).bind(entitlementId,COMPLIMENTARY_CAMPAIGN_ID)]);
       return Number(results?.[0]?.meta?.changes||0)?json({ok:true,status:'REVOKED'}):json({error:'That entitlement is already used, revoked or unavailable.'},409);
     }
     if(body?.action!=='PREPARE'||body?.confirmation!=='PREPARE 11 DECEMBER COMPLIMENTARY CAMPAIGN — DO NOT SEND')return json({error:'The preview-only preparation confirmation is invalid.'},400);
