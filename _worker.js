@@ -3649,7 +3649,7 @@ async function readOnlyPaymentVerification(request,env){
     const header=JSON.parse(new TextDecoder().decode(bytes(parts[0])));
     identity=JSON.parse(new TextDecoder().decode(bytes(parts[1])));
     // Public signing keys pinned for this bounded diagnostic. Rotation fails closed.
-    const accessKeys=/*payment-verification-public-keys*/[{"kid": "6bf0d866e68daa7718f87ddef9265b13213411f77605b6fa941d55aa712dad13", "kty": "RSA", "alg": "RS256", "use": "sig", "e": "AQAB", "n": "rZTqvBrSE8CxVl_OjlZhexE00CqrkVckqQUMSBI-KDVsUamzLzmvw3qykP0KPG03K3hTTy8Wm-vQ3xRN92zZptN2HL_hzREN91O2I69e9AFsDxIdOp7f76XtDM9NyUCluhg7cv6q6SHI-WcDS1mgJwPx-6CBU-1x_lMZdaIy3RZkxKNkczmvP3f4lb6GUBDavzKW4l3K-1cnOmIpjdAJhpdYzWQ3nwlQRthYqAkLkGS2gSk_Fbq1EdYIgWPoSXes7eaZ1ioOor3FRdct33vpFiRY0INzB8sUKZOrAN5lFG-Vw2xLtQ7VkDq8IfDB378-LzfBa68m5UpoSe_pOJgxzw"}, {"kid": "16870b82dffc15ff575024b8d8e60762e70b375fd5750bfb0906d77756474129", "kty": "RSA", "alg": "RS256", "use": "sig", "e": "AQAB", "n": "xkUNm2Glj0RKlgpPv5F1wuAQuDvhTpcbrBJ2nBng9Ik0dWkuHz-7c24MwY1TYxl1cdMJjdwCC0B2_u3lg1S4EpGUb4imCBlIUvZ1E5XEfhvCZEsWX_cN9Q8p3_P3sSgeHUzuj-IgicNdNHbOxK5cMHvXwDP5zeBo911kB4R_tqX7nUrAodAngvYlR4oD9tKB42StVs9giIrK1EsDeAr4ONx1Fc0tsjP_faA5rhyD3sf2HiqAKEnHOB2v3F6xIK0XjfqDDO180HTPN_-gYWSqj1paeyAPRriFZQAmJqWYR7tVNUxsmJURLnDrabhlkw502qamkL4PfH24De6Z_auftw"}];
+    const accessKeys=/*payment-verification-public-keys*/[{"kid":"44314b0e043c487bd7ff09fc14a561e2042eba581c3e9a0095d143976e38cdfe","kty":"RSA","alg":"RS256","use":"sig","e":"AQAB","n":"ptFzCFA7CGu-j7uALpHSOOOwOYhJ89zKdJqnrZvZzjZuPRXIYVqyq6MNuUE0BjTwnzwJQ0zs7EN6t3ivZiPGp352l6RIAUFeym6D5KARXo6630BbQ8FS8R88cThVDobeU-reTanjjXY7oVrOaPcGj16HJZAXg2eB7iqCqVFs1-kmQHrN0vft1VqafcJ1hQ0tQD3w7BoGywqOvj2fhPs5QbpCL64jAde4pbNqD8dUyn9XF9Iighl0Fc5M5bXJWvkTg8SpUWEehNS1KcEk2iICM2q14XAZo2Iq2itjOeAOSKE_-vAbzeRdtklrzc1OVMNSTJOL9EvRpx2a3wb7C7XUAQ"},{"kid":"6bf0d866e68daa7718f87ddef9265b13213411f77605b6fa941d55aa712dad13","kty":"RSA","alg":"RS256","use":"sig","e":"AQAB","n":"rZTqvBrSE8CxVl_OjlZhexE00CqrkVckqQUMSBI-KDVsUamzLzmvw3qykP0KPG03K3hTTy8Wm-vQ3xRN92zZptN2HL_hzREN91O2I69e9AFsDxIdOp7f76XtDM9NyUCluhg7cv6q6SHI-WcDS1mgJwPx-6CBU-1x_lMZdaIy3RZkxKNkczmvP3f4lb6GUBDavzKW4l3K-1cnOmIpjdAJhpdYzWQ3nwlQRthYqAkLkGS2gSk_Fbq1EdYIgWPoSXes7eaZ1ioOor3FRdct33vpFiRY0INzB8sUKZOrAN5lFG-Vw2xLtQ7VkDq8IfDB378-LzfBa68m5UpoSe_pOJgxzw"}];
     const jwk=accessKeys.find(key=>key.kid===header.kid);
     if(header.alg!=='RS256'||!jwk||identity.iss!=='https://still-sunset-1371.cloudflareaccess.com'||![].concat(identity.aud||[]).includes('bad3d946a17b7b31b9c97dbfbe9ed3f55b1120ca47636adf95c3e918bf496eb3')||!Number.isFinite(identity.exp)||identity.exp*1000<=Date.now()||(identity.nbf&&identity.nbf*1000>Date.now()+60000))throw new Error();
     const key=await crypto.subtle.importKey('jwk',jwk,{name:'RSASSA-PKCS1-v1_5',hash:'SHA-256'},false,['verify']);
@@ -3858,15 +3858,16 @@ async function specialEventRecoveryCapacity(env, booking) {
   return { ok: blockers.length === 0, blockers };
 }
 
-async function auditAllSpecialEventPayments(env, { repair = false } = {}) {
+async function auditAllSpecialEventPayments(env, { repair = false, reference = null, pendingOnly = false } = {}) {
   const eventId = 'special-event-johnny-rossato-2027';
   const rows = await env.BOOKINGS_DB.prepare(
     `SELECT b.*,p.code product_code,p.price_pence,o.status confirmation_status,o.provider_id confirmation_provider_id
      FROM special_event_bookings b
      JOIN special_event_ticket_products p ON p.id=b.product_id
      LEFT JOIN special_event_confirmation_outbox o ON o.booking_id=b.id
-     WHERE b.event_id=? ORDER BY b.created_at,b.id`
-  ).bind(eventId).all();
+     WHERE b.event_id=? AND (? IS NULL OR b.reference=?) AND (?=0 OR b.status='PENDING')
+     ORDER BY b.created_at,b.id`
+  ).bind(eventId,reference,reference,pendingOnly?1:0).all();
   const summary = { inspected: 0, paid: 0, failed: 0, pending: 0, complimentary: 0, repaired: 0, capacity_blocked: 0, errors: 0, results: [] };
   for (const booking of rows.results || []) {
     if (booking.payment_provider === 'COMPLIMENTARY') {
@@ -8410,7 +8411,11 @@ export default {
           const confirmation=clean((await request.json().catch(()=>({}))).confirmation,120);
           if(confirmation!=='AUDIT AND RECOVER VERIFIED JOHNNY PAYMENTS')return json({error:'The recovery confirmation is invalid.'},400);
         }
-        const result=await auditAllSpecialEventPayments(env,{repair:request.method==='POST'});
+        const reference=url.searchParams.get('reference');
+        const pendingOnly=url.searchParams.get('pending_only')==='1';
+        if(request.method==='POST'&&(reference||pendingOnly))return json({error:'Audit filters are read-only.'},400);
+        if(reference&&!/^BSE-[A-Z0-9-]{1,115}$/.test(reference))return json({error:'Invalid booking reference.'},400);
+        const result=await auditAllSpecialEventPayments(env,{repair:request.method==='POST',reference,pendingOnly});
         return json({ok:true,mode:request.method==='POST'?'RECOVERY':'READ_ONLY',...result});
       }
       if (path === '/api/admin/special-event-owner-test-refund' && request.method === 'POST') {
