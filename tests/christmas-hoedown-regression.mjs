@@ -4,6 +4,9 @@ import {DatabaseSync} from 'node:sqlite';
 import {createHash} from 'node:crypto';
 import {recoverComplimentaryCheckout} from '../payment-reconciliation.js';
 const root=new URL('../',import.meta.url);
+// Keep the historical December checkout scenario independent of the host clock.
+const HostDate=Date;
+globalThis.Date=class extends HostDate{static now(){return HostDate.parse('2026-12-17T12:00:00Z')}constructor(...args){super(...(args.length?args:[Date.now()]))}};
 const schema=readFileSync(new URL('fixtures/schema-only-20261112.sql',import.meta.url),'utf8');
 const migration=readFileSync(new URL('../migrations/0042_christmas_hoedown.sql',import.meta.url),'utf8');
 const source=readFileSync(new URL('../_worker.js',import.meta.url),'utf8').replaceAll("'./special-events.js'",JSON.stringify(new URL('../special-events.js',import.meta.url).href)).replaceAll("'./payment-reconciliation.js'",JSON.stringify(new URL('../payment-reconciliation.js',import.meta.url).href)).replaceAll("'./event-waiting-list-api.js'",JSON.stringify(new URL('../event-waiting-list-api.js',import.meta.url).href));
@@ -15,7 +18,9 @@ assert.equal(createHash('sha256').update(readFileSync(new URL('../christmas-hoed
 // A differently configured existing entry or same-day venue duplicate must abort, never overwrite.
 const different=new DatabaseSync(':memory:');different.exec(schema);different.exec(migration);different.prepare('UPDATE classes SET price_pence=600 WHERE id=?').run(id);assert.throws(()=>different.exec(migration),/CHRISTMAS_EXISTING_ENTRY_DIFFERS/);assert.equal(different.prepare('SELECT price_pence FROM classes WHERE id=?').get(id).price_pence,600);
 const duplicate=new DatabaseSync(':memory:');duplicate.exec(schema);duplicate.exec(`INSERT INTO classes(id,title,venue,location,starts_at,price_pence,capacity,status) VALUES('prior-draft','Existing Christmas draft','Low Places Bar','Synthetic venue','2026-12-18T19:15:00Z',800,50,'draft')`);assert.throws(()=>duplicate.exec(migration),/CHRISTMAS_DUPLICATE_REQUIRES_REVIEW/);assert.equal(duplicate.prepare('SELECT count(*) n FROM classes').get().n,1);
-const prepare=(sql,args=[])=>({sql,args,bind(...v){return prepare(sql,v)},async first(){return db.prepare(sql).get(...args)||null},async all(){return {results:db.prepare(sql).all(...args)}},async run(){return {success:true,meta:db.prepare(sql).run(...args)}}});
+// Historical fixture uses application time and SQLite time consistently.
+const fixtureSql=sql=>globalThis.Date===HostDate?sql:sql.replace(/'now'/g, "'2026-12-17T12:00:00Z'");
+const prepare=(sql,args=[])=>({sql:fixtureSql(sql),args,bind(...v){return prepare(sql,v)},async first(){return db.prepare(fixtureSql(sql)).get(...args)||null},async all(){return {results:db.prepare(fixtureSql(sql)).all(...args)}},async run(){return {success:true,meta:db.prepare(fixtureSql(sql)).run(...args)}}});
 const env={PAYMENT_RECONCILIATION_ENABLED:process.env.TEST_RECONCILIATION==='true'?'true':'false',ADMIN_EMAIL:'owner@example.test',SUMUP_API_KEY:'SYNTHETIC_ONLY',SUMUP_MERCHANT_CODE:'SYNTHETIC',BOOKINGS_DB:{prepare,async batch(items){db.exec('BEGIN');try{const result=items.map(s=>({success:true,meta:db.prepare(s.sql).run(...s.args)}));db.exec('COMMIT');return result}catch(e){db.exec('ROLLBACK');throw e}}}};
 let providerCalls=[],checkouts=new Map(),counter=0;
 globalThis.fetch=async(url,options={})=>{
@@ -43,6 +48,7 @@ response=await mod.bookingCalendar(new Request('https://bootscootinlinedancing.c
 // Even accidentally copied normal-class configuration cannot offer a £6/£4 alternative.
 const malformed={...klass,price_pence:600,social_only_enabled:1,social_only_price_pence:400,booking_format:'BEGINNER_IMPROVER'};assert.deepEqual((await mod.classTicketProducts(env,malformed)).map(p=>p.price_pence),[800]);assert.equal((await mod.resolveTicketProduct(env,malformed,{ticket_product_code:'SOCIAL_ONLY'})).status,409);
 assert.equal(db.prepare('PRAGMA foreign_key_check').all().length,0);
+globalThis.Date=HostDate;
 db.exec(readFileSync(new URL('../migrations/0044_waitlists_and_complimentary_campaigns.sql',import.meta.url),'utf8'));
 db.exec(`
 INSERT INTO classes(id,title,venue,location,starts_at,ends_at,price_pence,capacity,status) VALUES('synthetic-free-class','Synthetic 2027 Class','Local venue','Local address','2027-12-24T19:00:00Z','2027-12-24T21:00:00Z',800,10,'open');

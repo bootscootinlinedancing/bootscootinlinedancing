@@ -1198,16 +1198,33 @@ async function createClassCreditBooking(request,env){
 function admissionRewardDerivedStatus(reward,balance,today=londonCalendarDate()){
   if(reward.status==='REVOKED')return 'REVOKED';
   if(String(reward.active_from)>today)return 'SCHEDULED';
+  if(Number(balance)>0&&reward.minimum_sessions&&!reward.guaranteed_through&&String(reward.expires_on)<today)return 'AWAITING_SCHEDULE';
   if(String(reward.expires_on)<today)return 'EXPIRED';
   return Number(balance)>0?'ACTIVE':'USED';
 }
 
+async function refreshAdmissionRewardGuarantees(env,actor='SYSTEM'){
+  const db=env.BOOKINGS_DB;
+  const rows=(await db.prepare(`SELECT r.id,r.expires_on,h.scheduled_through guaranteed_through FROM customer_admission_rewards r JOIN admission_reward_guarantee_horizon h ON h.reward_id=r.id
+    WHERE r.status='ACTIVE' AND h.scheduled_through>r.expires_on`).all()).results||[];
+  for(const row of rows){
+    const operation=crypto.randomUUID(),key=`guarantee-extension:${row.id}:${row.guaranteed_through}`;
+    await db.batch([
+      db.prepare(`INSERT OR IGNORE INTO admission_reward_audit(id,reward_id,program_id,action,reason,actor,metadata_json,idempotency_key)
+        SELECT ?,r.id,r.program_id,'EXPIRY_EXTENDED','Minimum approved Friday session guarantee',?,json_object('previous_expiry',r.expires_on,'new_expiry',h.scheduled_through),?
+        FROM customer_admission_rewards r JOIN admission_reward_guarantee_horizon h ON h.reward_id=r.id WHERE r.id=? AND r.status='ACTIVE' AND h.scheduled_through=? AND h.scheduled_through>r.expires_on`).bind(operation,actor,key,row.id,row.guaranteed_through),
+      db.prepare(`UPDATE customer_admission_rewards SET expires_on=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND expires_on<? AND EXISTS(SELECT 1 FROM admission_reward_audit WHERE id=?)`).bind(row.guaranteed_through,row.id,row.guaranteed_through,operation)
+    ]);
+  }
+}
+
 async function memberAdmissionRewards(env,session,{includeClasses=false}={}){
   const result=await env.BOOKINGS_DB.prepare(`
-    SELECT r.*,p.code program_code,p.name program_name,p.description,
+    SELECT r.*,p.code program_code,p.name program_name,p.description,h.minimum_sessions,h.guaranteed_through,h.scheduled_through,
       COALESCE((SELECT SUM(l.amount) FROM admission_reward_ledger l WHERE l.reward_id=r.id),0) remaining_admissions
     FROM customer_admission_rewards r
     JOIN admission_reward_programs p ON p.id=r.program_id
+    LEFT JOIN admission_reward_guarantee_horizon h ON h.reward_id=r.id
     WHERE r.member_id=? AND r.customer_id=?
     ORDER BY r.expires_on,r.assigned_at,r.id
   `).bind(session.member_id,session.customer_id).all();
@@ -1216,7 +1233,7 @@ async function memberAdmissionRewards(env,session,{includeClasses=false}={}){
     id:reward.id,program_code:reward.program_code,program_name:reward.program_name,
     description:reward.description||'',original_allocation:Number(reward.original_allocation),
     remaining_admissions:Number(reward.remaining_admissions||0),active_from:reward.active_from,
-    expires_on:reward.expires_on,status:admissionRewardDerivedStatus(reward,reward.remaining_admissions,today)
+    expires_on:[reward.expires_on,reward.scheduled_through||''].sort().at(-1),minimum_sessions:reward.minimum_sessions||null,guaranteed_through:reward.guaranteed_through||null,status:admissionRewardDerivedStatus({...reward,expires_on:[reward.expires_on,reward.scheduled_through||''].sort().at(-1)},reward.remaining_admissions,today)
   }));
   let classes=[];
   if(includeClasses&&rewards.some(reward=>reward.status==='ACTIVE')){
@@ -1225,12 +1242,14 @@ async function memberAdmissionRewards(env,session,{includeClasses=false}={}){
         tp.product_code ticket_product_code,tp.price_pence ticket_price_pence
       FROM customer_admission_rewards r
       JOIN admission_reward_programs p ON p.id=r.program_id AND p.active=1
+      LEFT JOIN admission_reward_guarantee_horizon h ON h.reward_id=r.id
       JOIN admission_reward_class_eligibility e ON e.program_id=p.id AND e.eligible=1
       JOIN classes c ON c.id=e.class_id AND c.status='open' AND c.starts_at>?
       JOIN class_ticket_products tp ON tp.class_id=c.id AND tp.product_code='CLASS_SOCIAL' AND tp.enabled=1
       JOIN admission_reward_ticket_eligibility te ON te.program_id=p.id AND te.ticket_product_code=tp.product_code AND te.eligible=1
       WHERE r.member_id=? AND r.customer_id=? AND r.status='ACTIVE'
-        AND date(?) BETWEEN date(r.active_from) AND date(r.expires_on)
+        AND date(?) BETWEEN date(r.active_from) AND date(MAX(r.expires_on,COALESCE(h.scheduled_through,r.expires_on)))
+        AND (h.reward_id IS NULL OR (strftime('%w',c.starts_at)='5' AND date(c.starts_at)>=date(r.active_from) AND date(c.starts_at)<=date(MAX(r.expires_on,COALESCE(h.scheduled_through,r.expires_on)))))
         AND COALESCE((SELECT SUM(l.amount) FROM admission_reward_ledger l WHERE l.reward_id=r.id),0)>0
       ORDER BY c.starts_at
     `).bind(new Date().toISOString(),session.member_id,session.customer_id,today).all();
@@ -1251,6 +1270,7 @@ async function createAdmissionRewardBooking(request,env){
   const session=await memberSession(request,env);
   if(!session)return json({error:'Please log in to use an admission reward.'},401);
   if(!sameOriginWrite(request))return json({error:'This booking request could not be verified.'},403);
+  await refreshAdmissionRewardGuarantees(env);
   const body=await request.json().catch(()=>null);
   const rewardId=clean(body?.reward_id,120),classId=clean(body?.class_id,120),operationId=classCreditOperationId(body?.operation_id);
   if(!rewardId||!classId||!operationId||body?.terms_accepted!==true)return json({error:'Choose an eligible class and accept the booking terms.'},400);
@@ -1269,12 +1289,14 @@ async function createAdmissionRewardBooking(request,env){
     SELECT r.id reward_id,r.program_id,c.*,tp.product_code,tp.price_pence ticket_price_pence,tp.starts_at ticket_starts_at,tp.ends_at ticket_ends_at,tp.entry_at ticket_entry_at
     FROM customer_admission_rewards r
     JOIN admission_reward_programs p ON p.id=r.program_id AND p.active=1
+    LEFT JOIN admission_reward_guarantee_horizon h ON h.reward_id=r.id
     JOIN admission_reward_class_eligibility e ON e.program_id=p.id AND e.class_id=? AND e.eligible=1
     JOIN classes c ON c.id=e.class_id AND c.status='open' AND c.starts_at>?
     JOIN class_ticket_products tp ON tp.class_id=c.id AND tp.product_code='CLASS_SOCIAL' AND tp.enabled=1
     JOIN admission_reward_ticket_eligibility te ON te.program_id=p.id AND te.ticket_product_code=tp.product_code AND te.eligible=1
     WHERE r.id=? AND r.member_id=? AND r.customer_id=? AND r.status='ACTIVE'
       AND date(?) BETWEEN date(r.active_from) AND date(r.expires_on)
+      AND (h.reward_id IS NULL OR (strftime('%w',c.starts_at)='5' AND date(c.starts_at)>=date(r.active_from) AND date(c.starts_at)<=date(r.expires_on)))
       AND COALESCE((SELECT SUM(l.amount) FROM admission_reward_ledger l WHERE l.reward_id=r.id),0)>0
   `).bind(classId,new Date().toISOString(),rewardId,session.member_id,session.customer_id,londonCalendarDate()).first();
   if(!context)return json({error:'This reward is not active or this class is not eligible.'},409);
@@ -8414,9 +8436,9 @@ async function adminAdmissionRewards(request,env){
   if(request.method==='GET'){
     const [programs,rewards,classes,members]=await Promise.all([
       env.BOOKINGS_DB.prepare(`SELECT * FROM admission_reward_programs ORDER BY active DESC,name`).all(),
-      env.BOOKINGS_DB.prepare(`SELECT r.*,p.code program_code,p.name program_name,c.name customer_name,c.email customer_email,
+      env.BOOKINGS_DB.prepare(`SELECT r.*,p.code program_code,p.name program_name,c.name customer_name,c.email customer_email,h.minimum_sessions,h.guaranteed_through,
         COALESCE((SELECT SUM(l.amount) FROM admission_reward_ledger l WHERE l.reward_id=r.id),0) remaining_admissions
-        FROM customer_admission_rewards r JOIN admission_reward_programs p ON p.id=r.program_id JOIN customers c ON c.id=r.customer_id
+        FROM customer_admission_rewards r JOIN admission_reward_programs p ON p.id=r.program_id JOIN customers c ON c.id=r.customer_id LEFT JOIN admission_reward_guarantee_horizon h ON h.reward_id=r.id
         ORDER BY r.assigned_at DESC LIMIT 500`).all(),
       env.BOOKINGS_DB.prepare(`SELECT c.id,c.title,c.venue,c.starts_at,c.status,p.id program_id,p.name program_name,COALESCE(e.eligible,0) eligible
         FROM classes c CROSS JOIN admission_reward_programs p LEFT JOIN admission_reward_class_eligibility e ON e.class_id=c.id AND e.program_id=p.id
@@ -8427,6 +8449,7 @@ async function adminAdmissionRewards(request,env){
     return json({programs:programs.results||[],rewards:(rewards.results||[]).map(r=>({...r,remaining_admissions:Number(r.remaining_admissions||0),derived_status:admissionRewardDerivedStatus(r,r.remaining_admissions,today)})),classes:classes.results||[],members:members.results||[]});
   }
   if(request.method!=='POST')return json({error:'Method not allowed.'},405);
+  if(!sameOriginWrite(request))return json({error:'This HQ request could not be verified.'},403);
   const body=await request.json().catch(()=>null);if(!body)return json({error:'Reward request could not be read.'},400);
   const action=clean(body.action,40),operationId=classCreditOperationId(body.operation_id);
   if(!operationId||!clean(body.reason,300))return json({error:'A stable operation reference and audit reason are required.'},400);
@@ -8473,6 +8496,18 @@ async function adminAdmissionRewards(request,env){
     return json({ok:true});
   }
   const rewardId=clean(body.reward_id,120);
+  if(action==='SET_SESSION_GUARANTEE'){
+    const minimum=Number(body.minimum_sessions);
+    if(!Number.isInteger(minimum)||minimum<1||minimum>100)return json({error:'Enter a minimum of 1–100 approved Friday sessions.'},400);
+    const reward=await env.BOOKINGS_DB.prepare("SELECT id,program_id FROM customer_admission_rewards WHERE id=? AND status='ACTIVE'").bind(rewardId).first();
+    if(!reward)return json({error:'Active award not found.'},404);
+    await env.BOOKINGS_DB.batch([
+      env.BOOKINGS_DB.prepare(`INSERT INTO admission_reward_audit(id,reward_id,program_id,action,reason,actor,metadata_json,idempotency_key) VALUES(?,?,?,'SESSION_GUARANTEE_SET',?,?,json_object('minimum_sessions',?),?)`).bind(crypto.randomUUID(),reward.id,reward.program_id,reason,actor,minimum,auditKey),
+      env.BOOKINGS_DB.prepare(`INSERT INTO admission_reward_session_guarantees(reward_id,minimum_sessions) VALUES(?,?) ON CONFLICT(reward_id) DO UPDATE SET minimum_sessions=excluded.minimum_sessions,updated_at=CURRENT_TIMESTAMP`).bind(reward.id,minimum)
+    ]);
+    await refreshAdmissionRewardGuarantees(env,actor);
+    return json({ok:true});
+  }
   if(action==='EXTEND_EXPIRY'){
     const expiresOn=clean(body.expires_on,10);
     const results=await env.BOOKINGS_DB.batch([
@@ -8569,7 +8604,7 @@ async function serveMedia(request, env, pathname) {
 
 export {sundaySessionSelection,sundaySessionProducts,announcementIsVisible,londonCalendarDate,CHRISTMAS_HOEDOWN,christmasHoedownProduct};
 export default {
-  async scheduled(event, env, ctx) { ctx.waitUntil(Promise.all([processDueCampaigns(env),processAutomaticBookingNotifications(env),Promise.resolve({delegated:true,enabled:reconciliationEnabled(env)}),processSpecialEventConfirmations(env,(to,subject,html,text,options)=>sendTransactionalEmail(env,to,subject,html,text,'events',options)),expireEventWaitlistOffers(env),expireRegularClassWaitlist(env)])); },
+  async scheduled(event, env, ctx) { ctx.waitUntil(Promise.all([processDueCampaigns(env),processAutomaticBookingNotifications(env),Promise.resolve({delegated:true,enabled:reconciliationEnabled(env)}),processSpecialEventConfirmations(env,(to,subject,html,text,options)=>sendTransactionalEmail(env,to,subject,html,text,'events',options)),expireEventWaitlistOffers(env),expireRegularClassWaitlist(env),refreshAdmissionRewardGuarantees(env).catch(()=>{})])); },
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const incomingPath = url.pathname;

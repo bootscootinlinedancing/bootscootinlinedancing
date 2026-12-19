@@ -34,6 +34,17 @@ try{
     INSERT INTO admission_reward_ledger(id,reward_id,amount,event_type,reason,actor_type,actor_id,idempotency_key)
       VALUES('ledger-allocation','reward-a',2,'ALLOCATION','Fixture allocation','ADMIN','FIXTURE','fixture-allocation');`);
   assert.equal(query(`SELECT COUNT(*) FROM admission_reward_class_eligibility;`),'0','classes must default to ineligible');
+  query('PRAGMA foreign_keys=ON;\n'+readFileSync(join(root,'migrations/0047_award_session_guarantees.sql'),'utf8'));
+  query(`UPDATE customer_admission_rewards SET active_from='2027-01-15',expires_on='2027-02-05' WHERE id='reward-a';
+    INSERT INTO classes VALUES('friday1','Friday','2027-01-15T19:15:00Z','open'),('friday2','Friday','2027-01-22T19:15:00Z','open'),('friday3','Friday','2027-02-05T19:15:00Z','open'),('friday4','Friday','2027-02-19T19:15:00Z','cancelled');
+    INSERT INTO admission_reward_class_eligibility SELECT 'admission-program-golden-ticket',id,1,'fixture','FIXTURE',CURRENT_TIMESTAMP FROM classes WHERE id LIKE 'friday%';
+    INSERT INTO admission_reward_session_guarantees(reward_id,minimum_sessions) VALUES('reward-a',4);`);
+  assert.equal(query("SELECT COALESCE(guaranteed_through,'waiting') FROM admission_reward_guarantee_horizon WHERE reward_id='reward-a'"),'waiting');
+  query(`INSERT INTO classes VALUES('friday5','Friday','2027-02-26T19:15:00Z','open');
+    INSERT INTO admission_reward_class_eligibility VALUES('admission-program-golden-ticket','friday5',1,'fixture','FIXTURE',CURRENT_TIMESTAMP);`);
+  assert.equal(query("SELECT guaranteed_through FROM admission_reward_guarantee_horizon WHERE reward_id='reward-a'"),'2027-02-26');
+  query("UPDATE classes SET status='cancelled' WHERE id='friday2'");
+  assert.equal(query("SELECT COALESCE(guaranteed_through,'waiting') FROM admission_reward_guarantee_horizon WHERE reward_id='reward-a'"),'waiting');
   query(`INSERT INTO admission_reward_class_eligibility VALUES('admission-program-golden-ticket','class-a',1,'Fixture approval','FIXTURE',CURRENT_TIMESTAMP);
     INSERT INTO bookings VALUES('booking-a','customer-fixture','class-a','ADMISSION_REWARD','PAID');
     INSERT INTO admission_reward_ledger(id,reward_id,booking_id,class_id,amount,event_type,reason,actor_type,actor_id,idempotency_key)

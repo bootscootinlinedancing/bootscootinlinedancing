@@ -1,5 +1,7 @@
 # Waiting list and complimentary admission development
 
+- Award session guarantee foundation: opt-in migration 0047 and HQ control count only explicitly eligible, open Friday dates; preserve expiry until an approved date permits an extension, with audit history and no new publication. Synthetic tests cover a cancelled Friday and insufficient schedule. Full validator passes 21 suites after fixing the historical Christmas fixture clock. Remaining: actual Worker/browser award guarantee verification, independent release integration with latest production main, campaign delivery recovery and migration rehearsal. No award or class record changed in production.
+
 - Friday application wired: HQ action approves and sends a branded invitation; customer token flow supports decline or reserved SumUp checkout; pending reservations stay held; reconciliation checks missing IDs and runs expiry; DB guards public holds against protected queue inventory. Synthetic Worker test verifies checkout, duplicate-link rejection and paid confirmation. Still verify HQ email-action retries, group email routing and desktop/mobile customer/HQ browser paths before release.
 
 - Regular Friday invitation schema `0045` now enforces a same-class, same-ticket paid cancellation, FIFO, cancellation quantity and shared capacity inside the DB transaction. Synthetic test verifies skip rejection and decline release. Not wired yet: HQ approval/dispatch actions, private token checkout, expiry processing and recovery. Do not deploy schema or expose routes before those are verified.
