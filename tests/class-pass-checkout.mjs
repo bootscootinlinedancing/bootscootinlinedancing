@@ -23,12 +23,15 @@ for(const view of ['passes','class-passes','buyClassPassHeading','dashboard']){
 db.exec(`INSERT INTO class_pass_products(id,code,name,price_pence,original_credits,validity_days,active,display_order) VALUES
 ('class-pass-4','CLASS_PASS_4','4-Class Pass',2200,4,42,1,10),
 ('class-pass-6','CLASS_PASS_6','6-Class Pass',3200,6,56,1,20)`);
-const env={BOOKINGS_DB:{prepare},SUMUP_API_KEY:'mock',SUMUP_MERCHANT_CODE:'mock'};
+const env={BOOKINGS_DB:{prepare,async batch(statements){db.exec('BEGIN');try{const results=[];for(const statement of statements)results.push(await statement.run());db.exec('COMMIT');return results;}catch(error){db.exec('ROLLBACK');throw error;}}},SUMUP_API_KEY:'mock',SUMUP_MERCHANT_CODE:'mock'};
 const origin='https://fixture.example.test';
 const calls=[];
+const checkouts=new Map();
 global.fetch=async (url,opts)=>{
+ if(opts.method==='GET'){const id=url.split('/').at(-1);return Response.json(checkouts.get(id)||{}, {status:checkouts.has(id)?200:404});}
  calls.push(JSON.parse(opts.body));
- return Response.json({id:crypto.randomUUID(),hosted_checkout_url:'https://example.test/payment'});
+ const checkout={id:crypto.randomUUID(),...calls.at(-1),status:'PENDING',hosted_checkout_url:'https://example.test/payment',transactions:[]};
+ checkouts.set(checkout.id,checkout);return Response.json(checkout);
 };
 async function request(product_id,cookie='bs_member_session=mock',from=origin){
  n=0;
@@ -36,7 +39,7 @@ async function request(product_id,cookie='bs_member_session=mock',from=origin){
   method:product_id?'POST':'GET',headers:{origin:from,cookie,'content-type':'application/json'},
   body:product_id?JSON.stringify({product_id,price_pence:1}):undefined
  }),env,{});
- assert(n<12,'Unexpected database setup during checkout: '+n);
+ assert(n<60,'Unexpected database setup during checkout: '+n);
  return response;
 }
 assert.equal((await request('class-pass-4','')).status,401);
@@ -48,6 +51,7 @@ assert.equal(list.products.length,2);
 for(const product of list.products){
  const r=await request(product.id);
  assert.equal(r.status,201);
+ assert(n<12,'Unexpected database setup during new checkout: '+n);
  assert.equal((await r.json()).checkout_url,'https://example.test/payment');
  assert.equal(calls.at(-1).currency,'GBP');
  assert.equal(calls.at(-1).amount,product.price_pence/100);
@@ -55,3 +59,21 @@ for(const product of list.products){
 }
 assert.equal(db.prepare("SELECT COUNT(*) n FROM member_passes WHERE status='PENDING'").get().n,2);
 assert.equal(db.prepare('SELECT COUNT(*) n FROM class_pass_credit_ledger').get().n,0);
+const before=calls.length;
+const resumed=await (await request('class-pass-4')).json();
+assert.equal(resumed.checkout_url,'https://example.test/payment');
+assert.equal(calls.length,before);
+const pending=db.prepare("SELECT provider_checkout_id FROM member_passes WHERE product_id='class-pass-4'").get();
+checkouts.get(pending.provider_checkout_id).status='EXPIRED';
+assert.equal((await (await request('class-pass-4')).json()).status,'RESTART_REQUIRED');
+assert.equal(calls.length,before);
+const retries=await Promise.all([request('class-pass-4'),request('class-pass-4')]);
+assert.equal(retries.filter(r=>r.status===201).length,1);
+assert.equal(calls.length,before+1);
+const newPending=db.prepare("SELECT provider_checkout_id FROM member_passes WHERE product_id='class-pass-4' AND status='PENDING'").get();
+const paid=checkouts.get(newPending.provider_checkout_id);
+paid.status='PAID';paid.transactions=[{id:'synthetic-paid',status:'SUCCESSFUL',currency:'GBP',amount:22}];
+assert.equal((await (await request('class-pass-4')).json()).status,'ACTIVE');
+assert.equal(db.prepare("SELECT SUM(amount) n FROM class_pass_credit_ledger").get().n,4);
+assert.equal(calls.length,before+1);
+console.log('PASS pending resume, explicit restart, concurrent checkout prevention');

@@ -784,7 +784,7 @@ async function memberClassPassList(request,env){
   return json({ok:true,passes:passes.map(pass=>({id:pass.id,product_name:pass.product_name,
     purchased_at:pass.purchased_at||null,valid_through:pass.valid_through||null,
     original_credits:Number(pass.original_credits),remaining_credits:Number(pass.remaining_credits),
-    status:pass.derived_status,bookings:bookingsByPass.get(pass.id)||[]})),products});
+    status:pass.derived_status,product_id:pass.product_id,bookings:bookingsByPass.get(pass.id)||[]})),products});
 }
 
 async function classPassBalance(env,passId,memberId){
@@ -984,16 +984,43 @@ async function createClassPassCheckout(request,env){
   `).bind(productId).first():null;
   if(!product)return json({error:'Choose an available class pass.'},400);
 
+  const previous=await env.BOOKINGS_DB.prepare(`SELECT mp.*,p.name product_name,p.validity_days FROM member_passes mp JOIN class_pass_products p ON p.id=mp.product_id WHERE mp.member_id=? AND mp.product_id=? AND mp.status='PENDING' ORDER BY mp.created_at LIMIT 2`).bind(session.member_id,product.id).all();
+  const pending=previous.results||[];
+  if(pending.length>1)return json({error:'More than one pending purchase needs verification. Please contact Boot Scootin’ before paying again.'},409);
+  if(pending.length){
+    const pass=pending[0];
+    if(!pass.provider_checkout_id)return json({error:'Your previous payment is being verified. Please contact Boot Scootin’ before trying again.'},409);
+    let checkout;
+    try{checkout=await retrieveSumUpCheckout(env,pass.provider_checkout_id);}catch{}
+    if(!checkout||checkout.id!==pass.provider_checkout_id||checkout.currency!=='GBP'||Math.round(Number(checkout.amount)*100)!==Number(pass.purchase_amount_pence)||checkout.merchant_code!==String(env.SUMUP_MERCHANT_CODE)||!Array.isArray(checkout.transactions))
+      return json({error:'Your previous payment could not be verified. Please contact Boot Scootin’ before trying again.'},409);
+    if(checkout.status==='PAID'){
+      const successful=(checkout.transactions||[]).filter(t=>t.status==='SUCCESSFUL'&&t.id&&t.currency==='GBP'&&Math.round(Number(t.amount)*100)===Number(pass.purchase_amount_pence));
+      if(successful.length!==1)return json({error:'Your payment needs manual verification. Please do not pay again.'},409);
+      await applySumUpClassPassState(env,pass,{...checkout,transaction_id:successful[0].id},'MEMBER_RESUME');
+      return json({ok:true,status:'ACTIVE',purchase_id:pass.id});
+    }
+    if(['EXPIRED','FAILED','CANCELLED'].includes(checkout.status)&&!(checkout.transactions||[]).some(t=>t.status==='SUCCESSFUL'||t.status==='PENDING')){
+      await applySumUpClassPassState(env,pass,checkout,'MEMBER_RESUME');
+      return json({ok:true,status:'RESTART_REQUIRED',purchase_id:pass.id});
+    }
+    let url;
+    try{const parsed=new URL(checkout.hosted_checkout_url||checkout.hosted_checkout?.url||'');if(parsed.protocol==='https:')url=parsed.href;}catch{}
+    if(checkout.status==='PENDING'&&url)return json({ok:true,status:'PENDING',purchase_id:pass.id,checkout_url:url});
+    return json({error:'Your previous payment is unresolved. Please do not start another payment.'},409);
+  }
+
   const id=crypto.randomUUID();
   const reference=`BSP-${new Date().toISOString().slice(2,10).replaceAll('-','')}-${crypto.randomUUID().slice(0,8).toUpperCase()}`;
-  await env.BOOKINGS_DB.prepare(`
+  const inserted=await env.BOOKINGS_DB.prepare(`
     INSERT INTO member_passes(
       id,member_id,customer_id,product_id,status,original_credits,purchase_amount_pence,currency,payment_provider
-    ) VALUES(?,?,?,?, 'PENDING',?,?,'GBP','SUMUP')
-  `).bind(id,session.member_id,session.customer_id,product.id,Number(product.original_credits),Number(product.price_pence)).run();
+    ) SELECT ?,?,?,?,'PENDING',?,?,'GBP','SUMUP' WHERE NOT EXISTS(SELECT 1 FROM member_passes WHERE member_id=? AND product_id=? AND status='PENDING')
+  `).bind(id,session.member_id,session.customer_id,product.id,Number(product.original_credits),Number(product.price_pence),session.member_id,product.id).run();
+  if(!Number(inserted.meta?.changes))return json({error:'A purchase is already being prepared. Please refresh your passes.'},409);
   await appendClassPassAudit(env,{
     passId:id,action:'PURCHASE_STARTED',actorType:'MEMBER',actorId:session.member_id,
-    reason:'Member started secure SumUp checkout',next:{product_id:product.id,status:'PENDING'},
+    reason:'Member started secure SumUp checkout',next:{product_id:product.id,status:'PENDING',checkout_reference:reference},
     idempotencyKey:`class-pass-purchase-started:${id}`
   });
 
@@ -1017,13 +1044,13 @@ async function createClassPassCheckout(request,env){
       .bind(clean(checkout.id,180),id).run();
     return json({ok:true,purchase_id:id,status:'PENDING',checkout_url:checkoutUrl,product:{id:product.id,name:product.name}},201);
   }catch(error){
-    await env.BOOKINGS_DB.prepare(`UPDATE member_passes SET status='CANCELLED',updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='PENDING'`).bind(id).run();
+    // A provider response or D1 write may have been lost. Preserve the pending purchase.
     await appendClassPassAudit(env,{
       passId:id,action:'CHECKOUT_CREATION_FAILED',actorType:'SYSTEM',actorId:'SUMUP_CHECKOUT',
-      reason:'SumUp checkout could not be created',previous:{status:'PENDING'},next:{status:'CANCELLED'},
+      reason:'SumUp checkout outcome requires verification',previous:{status:'PENDING'},next:{status:'PENDING'},
       idempotencyKey:`class-pass-checkout-failed:${id}`
     });
-    return json({error:'SumUp could not open the secure payment page. No payment has been taken.'},502);
+    return json({error:'SumUp could not confirm the payment link. Please contact Boot Scootin’ before trying again.'},502);
   }
 }
 
