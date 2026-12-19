@@ -33,7 +33,7 @@ db.exec(readFileSync(new URL('../migrations/0034_johnny_owner_decisions.sql',imp
 db.exec(readFileSync(new URL('../migrations/0038_confirmation_dispatch_reliability.sql',import.meta.url),'utf8'));
 const prepare=(sql,params=[])=>({sql,params,bind(...values){return prepare(sql,values)},async first(){return db.prepare(sql).get(...params)||null},async all(){return {results:db.prepare(sql).all(...params)}},async run(){return {success:true,meta:db.prepare(sql).run(...params)}}});
 const objects=new Map(),uploads=new Map();
-const env={ADMIN_EMAIL:'owner@example.test',SUMUP_MERCHANT_CODE:'LOCAL_ONLY',BOOKINGS_DB:{prepare,async batch(items){db.exec('BEGIN');try{const result=items.map(item=>({success:true,meta:db.prepare(item.sql).run(...item.params)}));db.exec('COMMIT');return result}catch(error){db.exec('ROLLBACK');throw error}}},MEDIA_BUCKET:{async put(key,body,options){objects.set(key,{body:new Uint8Array(body),options})},async get(key,options={}){const value=objects.get(key);if(!value)return null;const range=options.range;if(!range)return {body:value.body};return {body:value.body.slice(range.offset,range.offset+range.length)}},async delete(key){objects.delete(key)},async createMultipartUpload(key,options){const uploadId=`upload-${uploads.size+1}`;uploads.set(uploadId,{key,options,parts:new Map()});return {uploadId}},resumeMultipartUpload(key,uploadId){const upload=uploads.get(uploadId);if(!upload||upload.key!==key)throw new Error('upload missing');return {async uploadPart(partNumber,bytes){upload.parts.set(partNumber,new Uint8Array(bytes));return {partNumber,etag:`etag-${partNumber}`}},async complete(parts){const combined=parts.sort((a,b)=>a.partNumber-b.partNumber).flatMap(part=>[...upload.parts.get(part.partNumber)]);objects.set(key,{body:new Uint8Array(combined),options:upload.options});uploads.delete(uploadId)}}}}};
+const env={ADMIN_EMAIL:'owner@example.test',SUMUP_MERCHANT_CODE:'LOCAL_ONLY',BOOKINGS_DB:{prepare,async batch(items){db.exec('SAVEPOINT d1_batch');try{const result=items.map(item=>({success:true,meta:db.prepare(item.sql).run(...item.params)}));db.exec('RELEASE d1_batch');return result}catch(error){db.exec('ROLLBACK TO d1_batch; RELEASE d1_batch');throw error}}},MEDIA_BUCKET:{async put(key,body,options){objects.set(key,{body:new Uint8Array(body),options})},async get(key,options={}){const value=objects.get(key);if(!value)return null;const range=options.range;if(!range)return {body:value.body};return {body:value.body.slice(range.offset,range.offset+range.length)}},async delete(key){objects.delete(key)},async createMultipartUpload(key,options){const uploadId=`upload-${uploads.size+1}`;uploads.set(uploadId,{key,options,parts:new Map()});return {uploadId}},resumeMultipartUpload(key,uploadId){const upload=uploads.get(uploadId);if(!upload||upload.key!==key)throw new Error('upload missing');return {async uploadPart(partNumber,bytes){upload.parts.set(partNumber,new Uint8Array(bytes));return {partNumber,etag:`etag-${partNumber}`}},async complete(parts){const combined=parts.sort((a,b)=>a.partNumber-b.partNumber).flatMap(part=>[...upload.parts.get(part.partNumber)]);objects.set(key,{body:new Uint8Array(combined),options:upload.options});uploads.delete(uploadId)}}}}};
 const customer={id:'special-customer'};
 db.prepare('INSERT INTO customers(id,name,email) VALUES(?,?,?)').run(customer.id,'Isolated Tester','isolated@example.test');
 db.exec(`INSERT INTO special_event_access_credentials(id,event_id,product_id,password_salt,password_hash,configured_by)
@@ -80,6 +80,36 @@ response=await publicSpecialEvents(new Request('https://example.test/api/special
 assert.equal(response.status,200);let publicEvent=await response.json();const publicProduct=publicEvent.ticket_products.find(product=>product.code==='EARLY_BIRD_WEEKEND');
 assert.equal(publicProduct.availability_status,'AVAILABLE');for(const field of ['allocation','sold_count','remaining'])assert.equal(field in publicProduct,false,`public product must not expose ${field}`);
 assert.equal('capacity' in publicEvent.days[0],false,'public event days must not expose capacity');
+// The two existing admissions consume the evening pool independently of the daytime pool.
+db.prepare('UPDATE special_events SET saturday_evening_capacity=3').run();
+db.prepare("UPDATE special_event_ticket_products SET release_state='ACTIVE' WHERE code='SATURDAY_EXPERIENCE'").run();
+const getAvailability=async()=>{
+  const publicData=await (await publicSpecialEvents(new Request('https://example.test/api/special-events?slug=johnny-rossato'),env,new URL('https://example.test/api/special-events?slug=johnny-rossato'))).json();
+  const hq=await (await adminSpecialEvents(new Request('https://example.test/api/admin/special-events?id=special-event-johnny-rossato-2027'),env,{email:'owner@example.test'})).json();
+  return [publicData.ticket_products.find(p=>p.code==='SATURDAY_EXPERIENCE'),hq.products.find(p=>p.code==='SATURDAY_EXPERIENCE')];
+};
+let [publicSaturday,hqSaturday]=await getAvailability();
+assert.equal(publicSaturday.availability_remaining,1);
+assert.equal(hqSaturday.public_remaining,1);
+assert(hqSaturday.remaining>hqSaturday.public_remaining);
+db.prepare("UPDATE special_event_ticket_products SET release_state='CLOSED' WHERE code='SATURDAY_EXPERIENCE'").run();
+[publicSaturday,hqSaturday]=await getAvailability();
+assert.equal(publicSaturday.availability_status,'SALES_CLOSED');
+assert.equal(hqSaturday.public_remaining,0);
+db.prepare("UPDATE special_event_ticket_products SET release_state='ACTIVE' WHERE code='SATURDAY_EXPERIENCE'").run();
+db.prepare('UPDATE special_events SET saturday_evening_capacity=5').run();
+[publicSaturday,hqSaturday]=await getAvailability();
+assert.equal(publicSaturday.availability_remaining,3);
+assert.equal(hqSaturday.public_remaining,3);
+db.exec('SAVEPOINT saturday_three');
+try{
+  const three={...body,product_code:'SATURDAY_EXPERIENCE',quantity:3,idempotency_key:'isolated-saturday-three',attendees:[{name:'Test One',age:25},{name:'Test Two',age:26},{name:'Test Three',age:27}]};
+  const threeResponse=await createSpecialEventReservation(new Request('https://example.test/api/special-event-reservations',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(three)}),env,{...services,sumUpFetch:async()=>Response.json({id:'isolated-three-checkout',hosted_checkout_url:'https://pay.example.test/three'},{status:201})});
+  assert.equal(threeResponse.status,201,await threeResponse.clone().text());
+  assert.equal((await threeResponse.json()).checkout_url,'https://pay.example.test/three');
+}finally{db.exec('ROLLBACK TO saturday_three; RELEASE saturday_three');}
+db.prepare("UPDATE special_event_ticket_products SET release_state='INACTIVE' WHERE code='SATURDAY_EXPERIENCE'").run();
+db.prepare('UPDATE special_events SET saturday_evening_capacity=20').run();
 db.prepare(`UPDATE special_event_ticket_products SET allocation=2 WHERE code='EARLY_BIRD_WEEKEND'`).run();
 response=await publicSpecialEvents(new Request('https://example.test/api/special-events?slug=johnny-rossato'),env,new URL('https://example.test/api/special-events?slug=johnny-rossato'));publicEvent=await response.json();assert.equal(publicEvent.ticket_products.find(product=>product.code==='EARLY_BIRD_WEEKEND').availability_status,'SOLD_OUT');
 db.prepare(`UPDATE special_event_ticket_products SET allocation=20 WHERE code='EARLY_BIRD_WEEKEND'`).run();

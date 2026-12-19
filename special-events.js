@@ -79,6 +79,13 @@ export async function specialEventReadiness(db,eventId){
       CASE WHEN p.allocation IS NULL THEN NULL ELSE MAX(0,p.allocation
         -CASE WHEN p.code='MINI_COMPETITION' THEN COALESCE((SELECT COUNT(*) FROM special_event_competition_entries c JOIN special_event_bookings b ON b.id=c.booking_id WHERE c.event_id=p.event_id AND c.status<>'WITHDRAWN' AND b.status='PAID'),0) ELSE COALESCE((SELECT SUM(b.quantity) FROM special_event_bookings b WHERE b.product_id=p.id AND b.status='PAID'),0) END
         -COALESCE((SELECT SUM(h.quantity) FROM special_event_holds h WHERE h.product_id=p.id AND h.status='ACTIVE' AND h.expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now')),0)) END remaining
+      ,COALESCE((SELECT MIN(MAX(0,CAST((d.capacity
+        -COALESCE((SELECT SUM(bd.places) FROM special_event_booking_days bd JOIN special_event_bookings b ON b.id=bd.booking_id WHERE bd.day_id=d.id AND b.status='PAID'),0)
+        -COALESCE((SELECT SUM(hd.places) FROM special_event_hold_days hd JOIN special_event_holds h ON h.id=hd.hold_id WHERE hd.day_id=d.id AND h.status='ACTIVE' AND h.expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now')),0))/pd.places_per_ticket AS INTEGER)))
+        FROM special_event_product_days pd JOIN special_event_days d ON d.id=pd.day_id WHERE pd.product_id=p.id AND pd.places_per_ticket>0 AND d.capacity IS NOT NULL),999999) day_capacity_remaining,
+      CASE WHEN p.includes_saturday_evening=1 AND (SELECT saturday_evening_capacity FROM special_events WHERE id=p.event_id) IS NOT NULL THEN MAX(0,(SELECT saturday_evening_capacity FROM special_events WHERE id=p.event_id)
+        -COALESCE((SELECT SUM(b.quantity) FROM special_event_bookings b JOIN special_event_ticket_products bp ON bp.id=b.product_id WHERE b.event_id=p.event_id AND b.status='PAID' AND bp.includes_saturday_evening=1),0)
+        -COALESCE((SELECT SUM(h.quantity) FROM special_event_holds h JOIN special_event_ticket_products hp ON hp.id=h.product_id WHERE h.event_id=p.event_id AND h.status='ACTIVE' AND h.expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now') AND hp.includes_saturday_evening=1),0)) ELSE 999999 END evening_capacity_remaining
       FROM special_event_ticket_products p WHERE p.event_id=? ORDER BY p.display_order`).bind(eventId).all(),
     db.prepare(`SELECT product_id FROM special_event_access_credentials WHERE event_id=? AND active=1`).bind(eventId).all()
   ]);
@@ -94,7 +101,17 @@ export async function specialEventReadiness(db,eventId){
   if(event.programme_approval_status!=='ARTIST_APPROVED')blockers.push('PROGRAMME_NOT_ARTIST_APPROVED');
   if(!event.artwork_url)blockers.push('EVENT_ARTWORK_NOT_UPLOADED');
   if((products.results||[]).some(product=>Number(product.password_required)&&!credentialProducts.has(product.id)))blockers.push('RESTRICTED_RELEASE_PASSWORD_NOT_CONFIGURED');
-  return {event,days:days.results||[],products:products.results||[],blockers,ready:blockers.length===0};
+  const availabilityProducts=(products.results||[]).map(p=>{
+    const allocation=p.remaining==null?999999:Number(p.remaining),day=Number(p.day_capacity_remaining),evening=Number(p.evening_capacity_remaining);
+    const open=event.status==='PUBLISHED'&&Number(event.publication_enabled)&&Number(event.checkout_enabled)&&p.release_state==='ACTIVE';
+    const reasons=[];
+    if(!open)reasons.push(p.release_state==='ACTIVE'?'Event checkout closed':`Product ${p.release_state.toLowerCase().replaceAll('_',' ')}`);
+    if(allocation===0)reasons.push('Allocation exhausted');
+    if(day<allocation&&day<=evening)reasons.push(`Shared workshop capacity: ${day} remaining`);
+    if(evening<allocation&&evening<=day)reasons.push(`Shared Saturday evening capacity: ${evening} remaining`);
+    return {...p,public_remaining:p.product_type!=='ADMISSION'?null:open?Math.max(0,Math.min(allocation,day,evening)):0,availability_reasons:reasons};
+  });
+  return {event,days:days.results||[],products:availabilityProducts,blockers,ready:blockers.length===0};
 }
 
 export async function publicSpecialEvents(request,env,url){

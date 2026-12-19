@@ -252,15 +252,15 @@ body.member-hub-body .member-auth-status{margin:.55rem 0 0!important;min-height:
         </div>
         <a href="bookings.html">Book a Class</a>
       </div>
-      <div id="memberPassList" class="member-pass-grid" aria-live="polite"><p>Loading your class passes…</p></div>
       <section class="member-card member-pass-purchase" aria-labelledby="buyClassPassHeading">
-        <p class="kicker red">Buy another pass</p>
+        <p class="kicker red">Buy a Class Pass</p>
         <h2 id="buyClassPassHeading">Choose your class pass.</h2>
         <p>One-off payment, not a subscription. Your pass belongs to you, is non-transferable, and one credit books one class place.</p>
         <div id="memberPassProducts" class="member-pass-products"></div>
         <p>Cancel or transfer your booking at least 24 hours before the class and your class credit will be returned. Late cancellations and non-attendance will use the credit. There is no online transfer control yet; please contact Boot Scootin’ if you need to arrange a transfer.</p>
         <p id="memberPassPurchaseStatus" class="member-pass-message" aria-live="polite"></p>
       </section>
+      <div id="memberPassList" class="member-pass-grid" aria-live="polite"><p>Loading your class passes…</p></div>
     </section>
 
     <section class="member-panel" data-member-panel="reviews">
@@ -518,6 +518,7 @@ body.member-hub-body .member-auth-status{margin:.55rem 0 0!important;min-height:
     const buttons = [...document.querySelectorAll('[data-member-view]')];
 
     function show(view, updateHash = true) {
+      if(view==='class-passes'||view==='buyClassPassHeading')view='passes';
       const valid = ['dashboard','passes','reviews','benefits','profile'].includes(view) ? view : 'dashboard';
       panels.forEach(panel => panel.classList.toggle('active', panel.dataset.memberPanel === valid));
       buttons.forEach(button => button.classList.toggle('active', button.dataset.memberView === valid));
@@ -599,7 +600,15 @@ body.member-hub-body .member-auth-status{margin:.55rem 0 0!important;min-height:
           return `<article class="member-card member-pass-card"><div class="member-pass-card-head"><h2>${memberEsc(pass.product_name)}</h2><span class="member-pass-status" data-status="${memberEsc(status)}">${memberEsc(status)}</span></div><div class="member-pass-facts"><span><small>Purchased</small><strong>${memberEsc(formatPassDate(String(pass.purchased_at||'').slice(0,10))||'Pending payment')}</strong></span><span><small>Valid until</small><strong>${memberEsc(formatPassDate(pass.valid_through)||'Not active yet')}</strong></span></div><strong>${remaining} of ${original} classes remaining</strong><div class="member-pass-boots" aria-label="${remaining} of ${original} class credits remaining">${boots}</div>${bookingRows?`<div class="member-pass-bookings"><h3>Classes booked with this pass</h3>${bookingRows}</div>`:'<p>No classes booked with this pass yet.</p>'}</article>`;
         }).join('');
       }
-      products.innerHTML=(data.products||[]).map(product=>`<article class="member-pass-product"><h3>${memberEsc(product.name)} — £${(Number(product.price_pence||0)/100).toFixed(0)}</h3><p>${Number(product.original_credits)} classes · valid ${Number(product.validity_days)===42?'6 weeks':'8 weeks'}</p><button class="member-profile-save" type="button" data-buy-pass="${memberEsc(product.id)}" aria-label="Buy ${memberEsc(product.name)} securely">Buy ${memberEsc(product.name)}</button></article>`).join('');
+      if(!data.products?.length){
+        products.textContent='No passes are available to buy right now. Please contact Boot Scootin’ if you need help.';
+        return;
+      }
+      products.innerHTML=(data.products||[]).map(product=>{
+        const pending=passes.some(pass=>pass.product_id===product.id&&String(pass.status).toUpperCase()==='PENDING');
+        const label=pending?'Continue to Payment':'Buy '+product.name;
+        return `<article class="member-pass-product"><h3>${memberEsc(product.name)} — £${(Number(product.price_pence||0)/100).toFixed(0)}</h3><p>${Number(product.original_credits)} classes · valid ${Number(product.validity_days)===42?'6 weeks':'8 weeks'}</p><button class="member-profile-save" type="button" data-buy-pass="${memberEsc(product.id)}">${memberEsc(label)}</button></article>`;
+      }).join('');
     }
     async function loadClassPasses(){
       const data=await api('/api/member/class-passes',{method:'GET',headers:{}});
@@ -609,7 +618,12 @@ body.member-hub-body .member-auth-status{margin:.55rem 0 0!important;min-height:
     document.getElementById('memberPassProducts')?.addEventListener('click',async event=>{
       const button=event.target.closest('[data-buy-pass]');if(!button)return;
       const message=document.getElementById('memberPassPurchaseStatus');button.disabled=true;message.textContent='Opening secure SumUp payment…';
-      try{const result=await api('/api/member/class-pass-checkout',{method:'POST',body:JSON.stringify({product_id:button.dataset.buyPass})});location.assign(result.checkout_url);}
+      try{const result=await api('/api/member/class-pass-checkout',{method:'POST',body:JSON.stringify({product_id:button.dataset.buyPass})});
+        if(result.status==='ACTIVE'){await loadClassPasses();message.textContent='Payment confirmed. Your pass is active.';return;}
+        if(result.status==='RESTART_REQUIRED'){button.textContent='Restart Payment';button.disabled=false;message.textContent='Your previous checkout has expired. Select Restart Payment to begin a new checkout.';return;}
+        if(!result.checkout_url||new URL(result.checkout_url).protocol!=='https:')throw new Error('The secure payment link is unavailable. Please contact Boot Scootin’ before trying again.');
+        location.assign(result.checkout_url);
+      }
       catch(error){message.textContent=error.message;button.disabled=false;}
     });
     async function reconcileClassPassReturn(){
@@ -745,7 +759,7 @@ body.member-hub-body .member-auth-status{margin:.55rem 0 0!important;min-height:
         if(membershipPreview) membershipPreview.hidden=true;
         if(previewPill) previewPill.hidden=true;
         app.hidden=false; showLogoutControls(true); renderMember(data);
-        await loadClassPasses().catch(error=>{document.getElementById('memberPassList').innerHTML=`<p>${memberEsc(error.message)}</p>`;});
+        await loadClassPasses().catch(error=>{document.getElementById('memberPassList').innerHTML=`<p>${memberEsc(error.message)}</p>`;document.getElementById('memberPassProducts').textContent='Class Pass products could not load. Please refresh or contact Boot Scootin’.';});
         const initial = location.hash.replace('#', '') || 'dashboard'; show(initial,false);
         await reconcileClassPassReturn();
       } catch {

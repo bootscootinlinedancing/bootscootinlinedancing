@@ -51,3 +51,18 @@ console.log('PASS owner/edge/path restrictions, private no-store responses, head
 
 const beforeAuthCalls=calls.length;for(const token of [await session({exp:1}),await session({iss:'https://wrong.example.test'}),await session({aud:['wrong']}),await session({nbf:Math.floor(Date.now()/1000)+3600}),await session({}, {alg:'HS256'}),ownerSession.split('.').slice(0,2).join('.')+'.AAAA']){response=await request({'Cf-Access-Jwt-Assertion':token});assert.equal(response.status,401);await responseJson(response);}assert.equal(calls.length,beforeAuthCalls,'invalid signatures/claims must never query SumUp');
 response=await request({'Cf-Access-Jwt-Assertion':'','Cf-Access-Authenticated-User-Email':'','Cookie':'CF_Authorization='+ownerSession,'X-Booking-Kind':'special','X-Booking-Reference':'BSE-SYNTHETIC-ONE'});assert.equal(response.status,200);assert.equal((await responseJson(response)).payment_match_verified,true,'signed owner cookie authenticates without forwarded headers');assert.equal(snapshot(),before);console.log('PASS cryptographic owner-cookie verification; wrong signatures, issuer, audience, expiry, not-before and algorithms fail closed');
+db.exec(`ALTER TABLE member_passes ADD COLUMN customer_id; ALTER TABLE member_passes ADD COLUMN product_id; ALTER TABLE member_passes ADD COLUMN purchase_amount_pence; ALTER TABLE member_passes ADD COLUMN currency; ALTER TABLE member_passes ADD COLUMN status; ALTER TABLE member_passes ADD COLUMN payment_provider;
+CREATE TABLE customers(id,name,email); CREATE TABLE class_pass_products(id,name); CREATE TABLE class_pass_audit_log(pass_id,action,next_json);
+INSERT INTO customers VALUES('customer','Synthetic','pass@example.test'); INSERT INTO class_pass_products VALUES('product','4-Class Pass');
+INSERT INTO member_passes VALUES('11111111-1111-4111-8111-111111111111','checkout-pass',NULL,'customer','product',2200,'GBP','PENDING','SUMUP');`);
+checkout.id='checkout-pass';checkout.checkout_reference='BSP-261218-ABCD1234';checkout.amount=22;checkout.status='EXPIRED';checkout.transactions=[];
+const passHeaders={'X-Booking-Kind':'class_pass','X-Booking-Reference':'11111111-1111-4111-8111-111111111111'};
+const passBefore=snapshot();
+result=await responseJson(await request(passHeaders));
+assert.equal(result.checkout.status,'EXPIRED');assert.equal(result.verification.ok,true);assert.equal(result.verification.reference_independently_stored,false);
+assert.equal(result.payment_match_verified,false);assert.equal(snapshot(),passBefore);
+checkout.status='PAID';checkout.transactions=[{id:'pass-tx',status:'SUCCESSFUL',currency:'GBP',amount:22}];
+result=await responseJson(await request(passHeaders));assert.equal(result.payment_match_verified,true);
+checkout.amount=23;result=await responseJson(await request(passHeaders));assert.equal(result.payment_match_verified,false);
+assert.equal(snapshot(),passBefore);
+console.log('PASS authenticated Class Pass lookup, expired/paid distinction, amount mismatch and no writes');
