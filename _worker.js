@@ -736,7 +736,7 @@ async function activeClassPassProducts(env){
 }
 async function publicClassPassProducts(env){
   if(!env.BOOKINGS_DB)return json({error:'Booking database is not connected.'},503);
-  await ensureBookingSchema(env);
+  // Use the installed class pass schema without running site-wide setup on each request.
   const products=await activeClassPassProducts(env);
   return json(products.map(product=>({id:product.id,name:product.name,price_pence:Number(product.price_pence),credits:Number(product.original_credits),validity_days:Number(product.validity_days)})));
 }
@@ -758,7 +758,7 @@ async function memberClassPasses(env,memberId){
 
 async function memberClassPassList(request,env){
   if(!env.BOOKINGS_DB)return json({error:'Booking database is not connected.'},503);
-  await ensureBookingSchema(env);
+  // Use the installed class pass schema without running site-wide setup on each request.
   const session=await memberSession(request,env);
   if(!session)return json({error:'Please log in to view your class passes.'},401);
   const passes=await memberClassPasses(env,session.member_id);
@@ -971,7 +971,7 @@ async function syncSumUpClassPass(env,pass,actor='SUMUP_STATUS_CHECK'){
 
 async function createClassPassCheckout(request,env){
   if(!env.BOOKINGS_DB)return json({error:'Booking database is not connected.'},503);
-  await ensureBookingSchema(env);
+  // Use the installed class pass schema without running site-wide setup on each request.
   const session=await memberSession(request,env);
   if(!session)return json({error:'Please log in to purchase a class pass.'},401);
   if(!sameOriginWrite(request))return json({error:'This purchase request could not be verified.'},403);
@@ -1029,7 +1029,7 @@ async function createClassPassCheckout(request,env){
 
 async function classPassPurchaseStatus(request,env,url){
   if(!env.BOOKINGS_DB)return json({error:'Booking database is not connected.'},503);
-  await ensureBookingSchema(env);
+  // Use the installed class pass schema without running site-wide setup on each request.
   const session=await memberSession(request,env);
   if(!session)return json({error:'Please log in to view this purchase.'},401);
   const purchaseId=clean(url.searchParams.get('purchase_id'),80);
