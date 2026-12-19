@@ -77,6 +77,29 @@ response=await publicSpecialEvents(new Request('https://example.test/api/special
 assert.equal(response.status,200);let publicEvent=await response.json();const publicProduct=publicEvent.ticket_products.find(product=>product.code==='EARLY_BIRD_WEEKEND');
 assert.equal(publicProduct.availability_status,'AVAILABLE');for(const field of ['allocation','sold_count','remaining'])assert.equal(field in publicProduct,false,`public product must not expose ${field}`);
 assert.equal('capacity' in publicEvent.days[0],false,'public event days must not expose capacity');
+// The two existing admissions consume the evening pool independently of the daytime pool.
+db.prepare('UPDATE special_events SET saturday_evening_capacity=3').run();
+db.prepare("UPDATE special_event_ticket_products SET release_state='ACTIVE' WHERE code='SATURDAY_EXPERIENCE'").run();
+const getAvailability=async()=>{
+  const publicData=await (await publicSpecialEvents(new Request('https://example.test/api/special-events?slug=johnny-rossato'),env,new URL('https://example.test/api/special-events?slug=johnny-rossato'))).json();
+  const hq=await (await adminSpecialEvents(new Request('https://example.test/api/admin/special-events?id=special-event-johnny-rossato-2027'),env,{email:'owner@example.test'})).json();
+  return [publicData.ticket_products.find(p=>p.code==='SATURDAY_EXPERIENCE'),hq.products.find(p=>p.code==='SATURDAY_EXPERIENCE')];
+};
+let [publicSaturday,hqSaturday]=await getAvailability();
+assert.equal(publicSaturday.availability_remaining,1);
+assert.equal(hqSaturday.public_remaining,1);
+assert(hqSaturday.remaining>hqSaturday.public_remaining);
+db.prepare("UPDATE special_event_ticket_products SET release_state='CLOSED' WHERE code='SATURDAY_EXPERIENCE'").run();
+[publicSaturday,hqSaturday]=await getAvailability();
+assert.equal(publicSaturday.availability_status,'SALES_CLOSED');
+assert.equal(hqSaturday.public_remaining,0);
+db.prepare("UPDATE special_event_ticket_products SET release_state='ACTIVE' WHERE code='SATURDAY_EXPERIENCE'").run();
+db.prepare('UPDATE special_events SET saturday_evening_capacity=5').run();
+[publicSaturday,hqSaturday]=await getAvailability();
+assert.equal(publicSaturday.availability_remaining,3);
+assert.equal(hqSaturday.public_remaining,3);
+db.prepare("UPDATE special_event_ticket_products SET release_state='INACTIVE' WHERE code='SATURDAY_EXPERIENCE'").run();
+db.prepare('UPDATE special_events SET saturday_evening_capacity=20').run();
 db.prepare(`UPDATE special_event_ticket_products SET allocation=2 WHERE code='EARLY_BIRD_WEEKEND'`).run();
 response=await publicSpecialEvents(new Request('https://example.test/api/special-events?slug=johnny-rossato'),env,new URL('https://example.test/api/special-events?slug=johnny-rossato'));publicEvent=await response.json();assert.equal(publicEvent.ticket_products.find(product=>product.code==='EARLY_BIRD_WEEKEND').availability_status,'SOLD_OUT');
 db.prepare(`UPDATE special_event_ticket_products SET allocation=20 WHERE code='EARLY_BIRD_WEEKEND'`).run();
