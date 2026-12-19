@@ -892,7 +892,11 @@ async function appendClassPassAudit(env,{passId,action,actorType,actorId=null,re
 async function applySumUpClassPassState(env,pass,checkout,actor='SUMUP_RECONCILIATION'){
   if(!pass||!checkout)return pass;
   const checkoutStatus=String(checkout.status||'').toUpperCase();
-  const transactionId=clean(checkoutTransactionId(checkout),180)||null;
+  if(checkout.id!==pass.provider_checkout_id||checkout.currency!=='GBP'||Math.round(Number(checkout.amount)*100)!==Number(pass.purchase_amount_pence)||checkout.merchant_code!==String(env.SUMUP_MERCHANT_CODE)||!Array.isArray(checkout.transactions))return pass;
+  const successful=checkout.transactions.filter(t=>t?.status==='SUCCESSFUL'&&t.id&&t.currency==='GBP'&&Math.round(Number(t.amount)*100)===Number(pass.purchase_amount_pence));
+  if(checkoutStatus==='PAID'&&successful.length!==1)return pass;
+  if(['FAILED','CANCELLED','EXPIRED'].includes(checkoutStatus)&&checkout.transactions.some(t=>['SUCCESSFUL','PENDING'].includes(t?.status)))return pass;
+  const transactionId=successful.length===1?clean(successful[0].id,180):null;
 
   if(checkoutStatus==='PAID'){
     const purchasedAt=pass.purchased_at||new Date().toISOString();
@@ -997,11 +1001,13 @@ async function createClassPassCheckout(request,env){
     if(checkout.status==='PAID'){
       const successful=(checkout.transactions||[]).filter(t=>t.status==='SUCCESSFUL'&&t.id&&t.currency==='GBP'&&Math.round(Number(t.amount)*100)===Number(pass.purchase_amount_pence));
       if(successful.length!==1)return json({error:'Your payment needs manual verification. Please do not pay again.'},409);
-      await applySumUpClassPassState(env,pass,{...checkout,transaction_id:successful[0].id},'MEMBER_RESUME');
+      const activated=await applySumUpClassPassState(env,pass,checkout,'MEMBER_RESUME');
+      if(activated?.status!=='ACTIVE')return json({error:'Your payment is being verified. Please do not pay again.'},409);
       return json({ok:true,status:'ACTIVE',purchase_id:pass.id});
     }
     if(['EXPIRED','FAILED','CANCELLED'].includes(checkout.status)&&!(checkout.transactions||[]).some(t=>t.status==='SUCCESSFUL'||t.status==='PENDING')){
-      await applySumUpClassPassState(env,pass,checkout,'MEMBER_RESUME');
+      const cancelled=await applySumUpClassPassState(env,pass,checkout,'MEMBER_RESUME');
+      if(cancelled?.status!=='CANCELLED')return json({error:'Your previous payment is being verified. Please do not pay again.'},409);
       return json({ok:true,status:'RESTART_REQUIRED',purchase_id:pass.id});
     }
     let url;
@@ -3696,22 +3702,28 @@ async function readOnlyPaymentVerification(request,env){
     return reply(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>HQ read-only payment verification</title>
 <style nonce="${nonce}">body{max-width:70rem;margin:2rem auto;padding:0 1rem;font:16px/1.5 system-ui}label{display:block;margin:1rem 0}input,select,button{font:inherit;padding:.6rem}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style>
 <h1>Read-only payment verification</h1><p>Owner access only. Checks one existing checkout and duplicate claims. This tool does not recover bookings or send emails.</p>
-<form id="lookup"><label>Booking type <select id="kind"><option value="regular">Regular class</option><option value="special">Special event</option></select></label><label>Exact booking reference <input id="reference" required maxlength="120" autocomplete="off" spellcheck="false"></label><button id="submit">Verify existing checkout</button></form><pre id="result" role="status" aria-live="polite"></pre>
+<form id="lookup"><label>Booking type <select id="kind"><option value="regular">Regular class</option><option value="special">Special event</option><option value="class_pass">Class Pass (purchase ID)</option></select></label><label>Exact booking reference <input id="reference" required maxlength="120" autocomplete="off" spellcheck="false"></label><button id="submit">Verify existing checkout</button></form><pre id="result" role="status" aria-live="polite"></pre>
 <script nonce="${nonce}">document.getElementById('lookup').addEventListener('submit',async event=>{event.preventDefault();const button=document.getElementById('submit'),output=document.getElementById('result');button.disabled=true;output.textContent='Checking…';try{const response=await fetch('/ranch/api/admin/payment-verification',{method:'GET',headers:{Accept:'application/json','X-Booking-Reference':document.getElementById('reference').value.trim(),'X-Booking-Kind':document.getElementById('kind').value},credentials:'same-origin',cache:'no-store',referrerPolicy:'no-referrer'});if(!String(response.headers.get('content-type')).includes('application/json'))throw new Error();output.textContent=JSON.stringify(await response.json(),null,2);}catch{output.textContent='Verification unavailable. No records were changed. Sign in to HQ again if needed.';}finally{button.disabled=false;}});</script></html>`,200,'text/html; charset=utf-8',nonce);
   }
-  if(!['regular','special'].includes(kind)||reference.length>120||!/^BS(?:E)?-[A-Z0-9-]+$/.test(reference))return reply({error:'Choose a valid type and exact booking reference.'},400);
+  if(!['regular','special','class_pass'].includes(kind)||reference.length>120||(kind==='class_pass'?!looksLikeSumUpTransactionId(reference):!/^BS(?:E)?-[A-Z0-9-]+$/.test(reference)))return reply({error:'Choose a valid type and exact booking reference.'},400);
   try{
     const table=kind==='regular'?'bookings':'special_event_bookings';
     const product=kind==='regular'?'ticket_product_label':'product_name_snapshot';
     const currency=kind==='regular'?'currency':"'GBP' AS currency";
-    const booking=await env.BOOKINGS_DB.prepare(`SELECT id,reference,customer_name,customer_email,quantity,amount_pence,${currency},status,payment_provider,provider_checkout_id,provider_transaction_id,${product} AS product_label FROM ${table} WHERE reference=?`).bind(reference).first();
+    const booking=kind==='class_pass'?await env.BOOKINGS_DB.prepare(`SELECT mp.id,mp.id reference,c.name customer_name,c.email customer_email,1 quantity,mp.purchase_amount_pence amount_pence,mp.currency,mp.status,mp.payment_provider,mp.provider_checkout_id,mp.provider_transaction_id,p.name product_label,
+      (SELECT json_extract(a.next_json,'$.checkout_reference') FROM class_pass_audit_log a WHERE a.pass_id=mp.id AND a.action='PURCHASE_STARTED' LIMIT 1) expected_reference
+      FROM member_passes mp JOIN customers c ON c.id=mp.customer_id JOIN class_pass_products p ON p.id=mp.product_id WHERE mp.id=?`).bind(reference).first():await env.BOOKINGS_DB.prepare(`SELECT id,reference,customer_name,customer_email,quantity,amount_pence,${currency},status,payment_provider,provider_checkout_id,provider_transaction_id,${product} AS product_label FROM ${table} WHERE reference=?`).bind(reference).first();
     if(!booking)return reply({error:'Booking not found.'},404);
     if(booking.payment_provider!=='SUMUP'||!booking.provider_checkout_id)return reply({error:'This booking has no SumUp checkout.'},409);
     let checkout;
     try{checkout=await retrieveSumUpCheckout(env,booking.provider_checkout_id,kind==='special'?'SUMUP_SPECIAL_EVENTS_API_KEY':'SUMUP_API_KEY');}
     catch{return reply({error:'Provider lookup unavailable. No records changed.'},502);}
     if(!checkout||typeof checkout!=='object'||Array.isArray(checkout))return reply({error:'Provider checkout unavailable. No records changed.'},502);
-    const verification=verifySpecialEventCheckout(booking,checkout,env.SUMUP_MERCHANT_CODE);
+    const verification=kind==='class_pass'?{
+      ...verifySpecialEventCheckout({...booking,reference:booking.expected_reference||checkout.checkout_reference},checkout,env.SUMUP_MERCHANT_CODE),
+      reference_independently_stored:Boolean(booking.expected_reference)
+    }:verifySpecialEventCheckout(booking,checkout,env.SUMUP_MERCHANT_CODE);
+    if(kind==='class_pass'&&!/^BSP-\d{6}-[A-Z0-9]{8}$/.test(String(checkout.checkout_reference||''))){verification.ok=false;verification.code='CHECKOUT_REFERENCE_INVALID';}
     const transactions=(Array.isArray(checkout.transactions)?checkout.transactions:[]).filter(item=>item&&typeof item==='object').map(item=>({id:clean(item.id,180)||null,code:clean(item.transaction_code||item.code,120)||null,status:clean(item.status,30)||null,amount:item.amount??null,currency:clean(item.currency,12)||null}));
     const successful=transactions.filter(item=>item.id&&item.status==='SUCCESSFUL'&&item.amount!=null&&Math.round(Number(item.amount)*100)===Number(booking.amount_pence)&&item.currency==='GBP');
     const ids=[...new Set([...transactions.map(item=>item.id),clean(checkout.transaction_id,180)].filter(Boolean))];
