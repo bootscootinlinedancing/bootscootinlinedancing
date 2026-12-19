@@ -101,10 +101,16 @@ export async function specialEventReadiness(db,eventId){
   if(event.programme_approval_status!=='ARTIST_APPROVED')blockers.push('PROGRAMME_NOT_ARTIST_APPROVED');
   if(!event.artwork_url)blockers.push('EVENT_ARTWORK_NOT_UPLOADED');
   if((products.results||[]).some(product=>Number(product.password_required)&&!credentialProducts.has(product.id)))blockers.push('RESTRICTED_RELEASE_PASSWORD_NOT_CONFIGURED');
-  const availabilityProducts=(products.results||[]).map(p=>({...p,
-    public_remaining:p.product_type!=='ADMISSION'?null:event.status==='PUBLISHED'&&Number(event.publication_enabled)&&Number(event.checkout_enabled)&&p.release_state==='ACTIVE'
-      ?Math.max(0,Math.min(p.remaining==null?999999:Number(p.remaining),Number(p.day_capacity_remaining),Number(p.evening_capacity_remaining))):0
-  }));
+  const availabilityProducts=(products.results||[]).map(p=>{
+    const allocation=p.remaining==null?999999:Number(p.remaining),day=Number(p.day_capacity_remaining),evening=Number(p.evening_capacity_remaining);
+    const open=event.status==='PUBLISHED'&&Number(event.publication_enabled)&&Number(event.checkout_enabled)&&p.release_state==='ACTIVE';
+    const reasons=[];
+    if(!open)reasons.push(p.release_state==='ACTIVE'?'Event checkout closed':`Product ${p.release_state.toLowerCase().replaceAll('_',' ')}`);
+    if(allocation===0)reasons.push('Allocation exhausted');
+    if(day<allocation&&day<=evening)reasons.push(`Shared workshop capacity: ${day} remaining`);
+    if(evening<allocation&&evening<=day)reasons.push(`Shared Saturday evening capacity: ${evening} remaining`);
+    return {...p,public_remaining:p.product_type!=='ADMISSION'?null:open?Math.max(0,Math.min(allocation,day,evening)):0,availability_reasons:reasons};
+  });
   return {event,days:days.results||[],products:availabilityProducts,blockers,ready:blockers.length===0};
 }
 
