@@ -123,7 +123,7 @@ assert.equal(db.prepare("SELECT count(*) n FROM special_event_confirmation_outbo
 assert.match(worker,/issued_reason==='COMPLIMENTARY_CLASS'.*Math\.min\(total,Math\.max\(0,Number\(unitPrice\)/s);
 assert.match(worker,/ticketProductCode!==['"]CLASS_SOCIAL['"]/);
 assert.match(worker,/COMPLIMENTARY_CAMPAIGN_ID='complimentary-2026-12-11'/);
-assert.match(worker,/send_enabled:false/);
+assert.match(worker,/send_enabled:String\(env\.COMPLIMENTARY_CAMPAIGN_SEND_ENABLED/);
 assert.doesNotMatch(worker,/action==='SEND_COMPLIMENTARY_CAMPAIGN'/);
 
 db.exec(readFileSync(new URL('../migrations/0045_regular_class_waitlist.sql',import.meta.url),'utf8'));
@@ -211,6 +211,7 @@ const call=async(path,body,overrides={})=>app.fetch(new Request(origin+'/api/'+p
   method:body?'POST':'GET',headers:{origin,'Cf-Access-Authenticated-User-Email':hq.ADMIN_EMAIL,'Content-Type':'application/json'},body:JSON.stringify(body)
 }),{...hq,RESEND_API_KEY:'',...overrides},{waitUntil(){}});
 const campaignPath='admin/complimentary-admission-campaign';
+db.exec(readFileSync(new URL('../migrations/0046_complimentary_email_outbox.sql',import.meta.url),'utf8'));
 const campaign=await (await call(campaignPath,{action:'PREPARE',confirmation:'PREPARE 11 DECEMBER COMPLIMENTARY CAMPAIGN — DO NOT SEND'})).json();
 assert.equal(campaign.send_enabled,false,JSON.stringify(campaign.error));
 const buyer=campaign.recipients.find(x=>x.email==='alex@example.test');
@@ -222,7 +223,6 @@ assert.equal(new Set([...buyer.codes,...guest.codes]).size,3);
 assert(buyer.codes.every(code=>buyer.preview_html.includes(code)&&!guest.preview_html.includes(code)));
 assert(!buyer.preview_html.includes(guest.codes[0]));
 assert(buyer.preview_html.includes('Sam Test'));
-db.exec(readFileSync(new URL('../migrations/0046_complimentary_email_outbox.sql',import.meta.url),'utf8'));
 const approval={action:'DISPATCH',confirmation:'APPROVE AND SEND 11 DECEMBER COMPLIMENTARY CAMPAIGN',entitlement_count:3,recipient_count:2};
 assert.equal((await call(campaignPath,approval)).status,409);
 assert.equal(db.prepare('SELECT COUNT(*) n FROM complimentary_email_outbox').get().n,0);
